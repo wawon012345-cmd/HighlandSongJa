@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <AssemblyName>HighlandSongJa</AssemblyName>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <!-- pdb を作らない（DLL に手元のパスが残らないように） -->
+    <DebugType>none</DebugType>
+    <!-- ゲームを C:（SSD）へ移した。今ある方を使う -->
+    <GameDir Condition="Exists('C:\Program Files (x86)\Steam\steamapps\common\A Highland Song')">C:\Program Files (x86)\Steam\steamapps\common\A Highland Song</GameDir>
+    <GameDir Condition="'$(GameDir)' == ''">M:\SteamLibrary\steamapps\common\A Highland Song</GameDir>
+    <Managed>$(GameDir)\A Highland Song_Data\Managed</Managed>
+    <!-- 開発版だけ処理ごとの時間を数える: dotnet build -c Release -p:Prof=true -->
+    <DefineConstants Condition="'$(Prof)' == 'true'">$(DefineConstants);HSJ_PROF</DefineConstants>
+    <!-- （誰でもビルドできるように）: 開発版は bin\Prof・obj\Prof に分けて出す。
+         配る版（bin\Release）を開発版で上書きしない。tools/make_release.py は bin\Release だけを使う -->
+    <OutputPath Condition="'$(Prof)' == 'true'">bin\Prof\</OutputPath>
+    <IntermediateOutputPath Condition="'$(Prof)' == 'true'">obj\Prof\</IntermediateOutputPath>
+  </PropertyGroup>
+  <!-- ゲームのフォルダは -p:GameDir="..." で変えられる（コマンドで渡した値が、この csproj の既定より先に効く）。
+       ゲームの dll はこのソースに含めない。ビルドする PC のゲームのフォルダから参照するだけ。
+       足りないときは、何を入れればよいかを書いて止める -->
+  <Target Name="HsjCheckRefs" BeforeTargets="ResolveAssemblyReferences;CoreCompile">
+    <Error Condition="!Exists('$(Managed)\Assembly-CSharp.dll')" Text="ゲームが見つかりません: $(GameDir)  → build_plugin.bat &quot;ゲームのフォルダ&quot; か dotnet build -p:GameDir=&quot;ゲームのフォルダ&quot; で場所を教えてください（A Highland Song.exe のあるフォルダ）。" />
+    <Error Condition="!Exists('$(GameDir)\BepInEx\core\BepInEx.dll')" Text="BepInEx 5 がゲームに入っていません: $(GameDir)\BepInEx\core\BepInEx.dll  → BepInEx 5（x64）を入れて、ゲームを一度起動してください。" />
+    <Error Condition="!Exists('$(GameDir)\BepInEx\plugins\XUnity.AutoTranslator\XUnity.AutoTranslator.Plugin.Core.dll')" Text="XUnity.AutoTranslator がゲームに入っていません  → XUnity.AutoTranslator-BepInEx-5.x.x を入れてください。" />
+  </Target>
+  <ItemGroup>
+    <Reference Include="BepInEx"><HintPath>$(GameDir)\BepInEx\core\BepInEx.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="0Harmony"><HintPath>$(GameDir)\BepInEx\core\0Harmony.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="XUnity.AutoTranslator.Plugin.Core"><HintPath>$(GameDir)\BepInEx\plugins\XUnity.AutoTranslator\XUnity.AutoTranslator.Plugin.Core.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Assembly-CSharp"><HintPath>$(Managed)\Assembly-CSharp.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Assembly-CSharp-firstpass"><HintPath>$(Managed)\Assembly-CSharp-firstpass.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine"><HintPath>$(Managed)\UnityEngine.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.CoreModule"><HintPath>$(Managed)\UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.IMGUIModule"><HintPath>$(Managed)\UnityEngine.IMGUIModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.TextRenderingModule"><HintPath>$(Managed)\UnityEngine.TextRenderingModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.UI"><HintPath>$(Managed)\UnityEngine.UI.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.UIModule"><HintPath>$(Managed)\UnityEngine.UIModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.ScreenCaptureModule"><HintPath>$(Managed)\UnityEngine.ScreenCaptureModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.TextMeshPro"><HintPath>$(Managed)\Unity.TextMeshPro.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.TextCoreFontEngineModule"><HintPath>$(Managed)\UnityEngine.TextCoreFontEngineModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.JSONSerializeModule"><HintPath>$(Managed)\UnityEngine.JSONSerializeModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Ink-Libraries"><HintPath>$(Managed)\Ink-Libraries.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.ImageConversionModule"><HintPath>$(Managed)\UnityEngine.ImageConversionModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.InputLegacyModule"><HintPath>$(Managed)\UnityEngine.InputLegacyModule.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+</Project>

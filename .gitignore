@@ -1,0 +1,23 @@
+# GitHub に出すのは下の「!」の物だけ（ほかは全部出さない）
+# 出さない理由: 訳の表・道具はゲームの英文を含む。work・原画像はゲームから取り出した物。
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/build_plugin.bat
+
+!/plugin/
+/plugin/*
+!/plugin/*.cs
+!/plugin/*.csproj
+
+!/plugin_lang/
+/plugin_lang/*
+!/plugin_lang/*.cs
+!/plugin_lang/*.csproj
+
+!/installer/
+/installer/*
+!/installer/installer.py
+!/installer/build_exe.bat
+!/installer/HighlandSongModInstaller.spec
