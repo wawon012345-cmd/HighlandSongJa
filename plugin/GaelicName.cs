@@ -6,7 +6,8 @@
 //     size:   カタカナの大きさ（%） / dropPeriod: both のとき原文の文末の「.」を消す
 //   ruby（原文はそのまま、その下に小さく「（カタカナ）」）。ゲール語名の部品の子に「Gaelic Name Ruby」の字の部品を作る
 //     rubySize: カタカナの大きさ（ゲール語名の字の大きさの %）
-//     rubyDx / rubyDy: 置く所。ゲール語名の 1 行目の 1 字目の左端・底（ベースライン）から、ゲール語名の字の大きさを 1 として右・下へ
+//     rubyDx / rubyDy: 置く所。ゲール語名の 1 行目の左右の中心・底（ベースライン）から、ゲール語名の字の大きさを 1 として右・下へ
+//       （2026-12-23 から横は中心合わせ: ルビの左右の中心を原文の 1 行目の中心に。前は 1 字目の左端に合わせていた）
 //     font・ratio・spacing は both と同じ値を使う。全角の（）もカタカナと同じく縮める
 //   both の形: 原文（文末の . を消す）＋「(」＋カタカナ＋「)」。カッコは原文のフォントのまま
 //   カタカナは XUnity の訳（HighlandUI.txt の「Lann Maol.=ラン・モール」など）。訳が無い名前は原文のまま
@@ -30,11 +31,22 @@ namespace HighlandSongJa
         internal static float RubyDescDy = 0f;
         internal static float NoteKana = 75f;
         static readonly System.Text.RegularExpressions.Regex Descender = new System.Text.RegularExpressions.Regex("[gjpqyç]");
-        const string RubyName = "Gaelic Name Ruby";
+        internal const string RubyName = "Gaelic Name Ruby";
 
-        class Entry { public string En, Kana, Expected; }
+        class Entry
+        {
+            public string En, Kana, Expected;
+            public Transform RubyTr; public TextMeshProUGUI RubyTmp; public bool RubySearched;
+            public bool HasCache;
+            public TMP_FontAsset LastFont; public Material LastMat;
+            public float LastSize, LastBaseY, LastLeftX, LastCfgSize, LastCfgDx, LastCfgDy, LastCfgDescDy;
+            public string LastRubyText, LastParentText;
+            public Color LastColor; public float LastAlpha;
+            public string WrapKana, WrapFont, WrapRes; public float WrapRatio, WrapSpacing;
+        }
         static readonly Dictionary<TMP_Text, Entry> Known = new Dictionary<TMP_Text, Entry>();
         static readonly HashSet<TMP_Text> Pending = new HashSet<TMP_Text>();
+        static bool _hiddenWhenClosed;
 
         internal static void Configure(string mode, string font, double ratio, double spacing, double size, bool drop,
                                        double rubySize, double rubyDx, double rubyDy, double rubyDescDy = 0, double noteKana = 75)
@@ -110,9 +122,11 @@ namespace HighlandSongJa
         static void SetTextPrefix(TMP_Text __instance, string value)
         {
             if (!string.IsNullOrEmpty(value) || !Known.ContainsKey(__instance)) return;
+            var e = Known[__instance];
+            e.HasCache = false;
             Known.Remove(__instance);
             Pending.Remove(__instance);
-            var rt = __instance.transform.Find(RubyName);
+            var rt = e.RubyTr != null ? e.RubyTr : __instance.transform.Find(RubyName);
             if (rt != null && rt.gameObject.activeSelf) rt.gameObject.SetActive(false);
         }
 
@@ -137,22 +151,48 @@ namespace HighlandSongJa
         internal static void LateUpdate()
         {
             using var _prof = Prof.S("GaelicName.LateUpdate");
+            if (Known.Count == 0) return;
+            // 日記が閉じている間は山々のゲール語名は見えないので、閉じた直後に 1 回だけルビを隠して以降は走査を省く
+            bool jOpen = MonoSingleton<JournalController>.isInstantiated && MonoSingleton<JournalController>.instance.visible;
+            if (!jOpen)
+            {
+                if (_hiddenWhenClosed) return;
+                _hiddenWhenClosed = true;
+                foreach (var kv in Known)
+                {
+                    var e = kv.Value;
+                    if (e.RubyTr != null && e.RubyTr.gameObject.activeSelf) { e.RubyTr.gameObject.SetActive(false); e.HasCache = false; }
+                }
+                return;
+            }
+            _hiddenWhenClosed = false;
             foreach (var kv in Known)
             {
                 var t = kv.Key;
                 if (t == null) continue;
-                var rt = t.transform.Find(RubyName);
-                bool want = Mode == "ruby" && !_showOriginal && kv.Value.Kana != null && t.isActiveAndEnabled && !string.IsNullOrEmpty(t.text);
-                if (!want) { if (rt != null && rt.gameObject.activeSelf) rt.gameObject.SetActive(false); continue; }
-                try { PlaceRuby(t, rt, kv.Value.Kana); }
+                var e = kv.Value;
+                bool want = Mode == "ruby" && !_showOriginal && e.Kana != null && t.isActiveAndEnabled && !string.IsNullOrEmpty(t.text);
+                if (!want)
+                {
+                    if (e.RubyTr != null && e.RubyTr.gameObject.activeSelf) { e.RubyTr.gameObject.SetActive(false); e.HasCache = false; }
+                    continue;
+                }
+                if (e.RubyTr == null && !e.RubySearched)
+                {
+                    e.RubySearched = true;
+                    e.RubyTr = t.transform.Find(RubyName);
+                    if (e.RubyTr != null) e.RubyTmp = e.RubyTr.GetComponent<TextMeshProUGUI>();
+                }
+                try { PlaceRuby(t, e, e.Kana); }
                 catch (Exception ex) { Plugin.I.Info("ゲール語名のルビで失敗 " + ex.Message); }
             }
         }
 
-        static void PlaceRuby(TMP_Text t, Transform rt, string kana)
+        static void PlaceRuby(TMP_Text t, Entry e, string kana)
         {
-            TextMeshProUGUI r;
-            if (rt == null)
+            TextMeshProUGUI r = e.RubyTmp;
+            Transform rt = e.RubyTr;
+            if (rt == null || r == null)
             {
                 var go = new GameObject(RubyName, typeof(RectTransform));
                 go.layer = t.gameObject.layer;
@@ -161,34 +201,67 @@ namespace HighlandSongJa
                 r.raycastTarget = false; r.enableWordWrapping = false; r.overflowMode = TextOverflowModes.Overflow;
                 r.alignment = TextAlignmentOptions.TopLeft;
                 rt = go.transform;
+                e.RubyTr = rt; e.RubyTmp = r; e.RubySearched = true; e.HasCache = false;
             }
-            else
+            var pi = t.textInfo;
+            // 親の字がまだ並んでいないときは、隠したルビを出さない（前の位置で 1 フレーム出ることがあった。12-24 Gemini の指摘）
+            if (pi == null || pi.characterCount == 0 || pi.lineCount == 0) return;
+            if (!rt.gameObject.activeSelf)
             {
-                r = rt.GetComponent<TextMeshProUGUI>();
-                if (!rt.gameObject.activeSelf) rt.gameObject.SetActive(true);
+                rt.gameObject.SetActive(true);
+                e.HasCache = false;
             }
+            // 2026-12-23 ユーザー指摘（ルビは原文の中心に合わせるもの）: 前は親の 1 行目の 1 字目の左端に合わせていた。
+            //   親の 1 行目の見える字の形の左端〜右端の中心に、ルビの見える字の形の中心を合わせる（rubyDx はそこからのずれ）
+            var pl0 = pi.lineInfo[0];
+            int pf = pl0.firstVisibleCharacterIndex, pl = pl0.lastVisibleCharacterIndex;
+            if (pf < 0 || pl < pf || pl >= pi.characterCount) { pf = pl0.firstCharacterIndex; pl = pl0.lastCharacterIndex; }
+            float baseY = pl0.baseline, leftX = (pi.characterInfo[pf].bottomLeft.x + pi.characterInfo[pl].topRight.x) / 2f;   // leftX は親の中心
+            float size = t.fontSize * RubySize / 100f;
+            if (e.WrapRes == null || e.WrapKana != kana || e.WrapFont != Font
+                || Math.Abs(e.WrapRatio - Ratio) > 0.0001f || Math.Abs(e.WrapSpacing - Spacing) > 0.0001f)
+            {
+                e.WrapRes = Wrap("（" + kana + "）", false);
+                e.WrapKana = kana; e.WrapFont = Font; e.WrapRatio = Ratio; e.WrapSpacing = Spacing;
+            }
+            string s = e.WrapRes;
+            string ptxt = t.text ?? "";
+            if (!e.HasCache || e.LastColor != t.color) { r.color = t.color; e.LastColor = t.color; }
+            if (!e.HasCache || Math.Abs(e.LastAlpha - t.alpha) > 0.001f) { r.alpha = t.alpha; e.LastAlpha = t.alpha; }
+            // 親の文字・位置・フォント・設定が変わっていなければメッシュの作り直しを省く
+            if (e.HasCache && e.LastFont == t.font && e.LastMat == t.fontSharedMaterial
+                && Math.Abs(e.LastSize - size) <= 0.01f && e.LastRubyText == s && e.LastParentText == ptxt
+                && Math.Abs(e.LastBaseY - baseY) <= 0.01f && Math.Abs(e.LastLeftX - leftX) <= 0.01f
+                && Math.Abs(e.LastCfgSize - RubySize) <= 0.01f && Math.Abs(e.LastCfgDx - RubyDx) <= 0.001f
+                && Math.Abs(e.LastCfgDy - RubyDy) <= 0.001f && Math.Abs(e.LastCfgDescDy - RubyDescDy) <= 0.001f)
+                return;
             var prt = t.rectTransform; var rr = r.rectTransform;
-            rr.anchorMin = Vector2.zero; rr.anchorMax = Vector2.one; rr.pivot = prt.pivot; rr.sizeDelta = Vector2.zero;   // 親と同じ四角（座標も親と同じになる）
-            rr.localRotation = Quaternion.identity; rr.localScale = Vector3.one;
+            if (rr.anchorMin != Vector2.zero) rr.anchorMin = Vector2.zero;
+            if (rr.anchorMax != Vector2.one) rr.anchorMax = Vector2.one;
+            if (rr.pivot != prt.pivot) rr.pivot = prt.pivot;
+            if (rr.sizeDelta != Vector2.zero) rr.sizeDelta = Vector2.zero;   // 親と同じ四角（座標も親と同じになる）
+            if (rr.localRotation != Quaternion.identity) rr.localRotation = Quaternion.identity;
+            if (rr.localScale != Vector3.one) rr.localScale = Vector3.one;
             if (r.font != t.font) r.font = t.font;
             if (r.fontSharedMaterial != t.fontSharedMaterial) r.fontSharedMaterial = t.fontSharedMaterial;
-            r.color = t.color; r.alpha = t.alpha;
-            float size = t.fontSize * RubySize / 100f;
             if (Math.Abs(r.fontSize - size) > 0.01f) r.fontSize = size;
-            string s = Wrap("（" + kana + "）", false);
             if (r.text != s) r.text = s;
-            // 親（ゲール語名）の 1 行目の底と 1 字目の左端
-            var pi = t.textInfo;
-            if (pi == null || pi.characterCount == 0 || pi.lineCount == 0) return;
-            float baseY = pi.lineInfo[0].baseline, leftX = pi.characterInfo[pi.lineInfo[0].firstCharacterIndex].origin;
             r.ForceMeshUpdate();
             var ri = r.textInfo;
             if (ri == null || ri.characterCount == 0 || ri.lineCount == 0) return;
             // textInfo の座標はルビの部品自身の座標（ずらし量 anchoredPosition を含まない）。親と同じ四角なので、親の座標 = ルビの座標 + ずらし量
-            float rBase = ri.lineInfo[0].baseline, rLeft = ri.characterInfo[0].origin;
-            float dy = RubyDy + (RubyDescDy != 0f && Descender.IsMatch(Plugin.Tags.Replace(t.text ?? "", "")) ? RubyDescDy : 0f);
+            var rl0 = ri.lineInfo[0];
+            int rf = rl0.firstVisibleCharacterIndex, rlast = rl0.lastVisibleCharacterIndex;
+            if (rf < 0 || rlast < rf || rlast >= ri.characterCount) { rf = rl0.firstCharacterIndex; rlast = rl0.lastCharacterIndex; }
+            float rBase = rl0.baseline, rLeft = (ri.characterInfo[rf].bottomLeft.x + ri.characterInfo[rlast].topRight.x) / 2f;   // rLeft はルビの中心
+            float dy = RubyDy + (RubyDescDy != 0f && Descender.IsMatch(Plugin.Tags.Replace(ptxt, "")) ? RubyDescDy : 0f);
             var want = new Vector2(leftX + RubyDx * t.fontSize - rLeft, baseY - dy * t.fontSize - rBase);
             if ((rr.anchoredPosition - want).sqrMagnitude > 0.01f) rr.anchoredPosition = want;
+            e.HasCache = true;
+            e.LastFont = t.font; e.LastMat = t.fontSharedMaterial;
+            e.LastSize = size; e.LastBaseY = baseY; e.LastLeftX = leftX;
+            e.LastCfgSize = RubySize; e.LastCfgDx = RubyDx; e.LastCfgDy = RubyDy; e.LastCfgDescDy = RubyDescDy;
+            e.LastRubyText = s; e.LastParentText = ptxt;
         }
 
         static string F(float v) { return v.ToString("0.###", CultureInfo.InvariantCulture); }

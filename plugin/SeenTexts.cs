@@ -42,6 +42,7 @@ namespace HighlandSongJa
         internal static void Record(Component c, string text)
         {
             if (_failed || Enabled == null || !Enabled.Value || c == null || string.IsNullOrEmpty(text)) return;
+            using var _prof = Prof.S("SeenTexts.Record");
             try
             {
                 bool latin = false;

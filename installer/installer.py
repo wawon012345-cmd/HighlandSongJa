@@ -5,7 +5,9 @@
 #   mod.json の項目（files 以外は無くてよい）:
 #   title, name       画面の題と、記録に使う名前
 #   files             [["このフォルダの中のファイル", "ゲームのフォルダの中の置き場所"], ...]
-#   tree              "files" など。このフォルダの中のそのフォルダを、ゲームのフォルダへ同じ形でまるごと写す
+#   tree              "files" など。このフォルダの中のそのフォルダから、tree_list に書いたファイルだけを、ゲームのフォルダへ同じ形で写す
+#   tree_list         [["tree の中の場所", 大きさ, "SHA-256"], ...]。配る版を作るとき tools/make_release.py が書く（2026-12-24 ユーザー指示:
+#                     files に置かれたほかのファイルまで写していた → 一覧の物だけ写し、入れる前に大きさと SHA-256 で中身を確かめる）
 #   prereqs           BepInEx のあとに入れる物（XUnity・予備のフォントなど）。下の PREREQ の説明
 #   settings          入れるときに書く ini / cfg の値 [{"file": ..., "values": [[節, 名前, 値], ...]}]
 #   options           ✓ で切り替える設定 [{"label", "help", "file", "section", "key", "on", "off", "default"}]
@@ -14,7 +16,7 @@
 #   open_folders      「フォルダを開く」ボタン [{"label", "path"（ゲームのフォルダからの場所）, "help"}]（入れる・外すのどちらの画面にも出す）
 # 入れたファイルは、ゲームのフォルダの BepInEx/HighlandSongMods_installer.json に書いておき、
 # 外すときはそこに書いたファイルだけを消す（ほかの MOD やユーザーのファイルには触らない）。
-import ctypes, fnmatch, json, os, shutil, subprocess, sys, time, zipfile, webbrowser
+import ctypes, fnmatch, hashlib, json, os, shutil, subprocess, sys, time, zipfile, webbrowser
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -113,7 +115,11 @@ def check_bepinex_zip(z):
     names = [n.replace("\\", "/") for n in z.namelist()]
     bad = safe_names(names)
     if bad: return bad
-    if "winhttp.dll" not in names: return "winhttp.dll がありません（BepInEx の Windows 用の zip ではないようです）"
+    if "winhttp.dll" not in names:
+        # 2026-12-24 ユーザーが Linux 用（BepInEx_linux_x64_…zip）を選んで入らなかった → 何の zip かをはっきり書く
+        if any(n.endswith("libdoorstop.dylib") for n in names): return "macOS 用の zip です。Windows 用の BepInEx_win_x64_5.x.x.zip を選んでください"
+        if any(n.endswith("libdoorstop.so") for n in names) or "run_bepinex.sh" in names: return "Linux 用の zip です。Windows 用の BepInEx_win_x64_5.x.x.zip を選んでください"
+        return "winhttp.dll がありません（BepInEx の Windows 用の zip ではないようです）。BepInEx_win_x64_5.x.x.zip を選んでください"
     if "BepInEx/core/BepInEx.dll" not in names:
         if any(n.startswith("BepInEx/core/BepInEx.Core") for n in names): return "BepInEx 6 の zip のようです。このゲームの MOD は BepInEx 5 用です"
         return "BepInEx/core/BepInEx.dll がありません"
@@ -153,7 +159,8 @@ def install_bepinex(d, zip_path):
 # {"key", "name", "page", "hint"（選ぶファイルの名前の例）, "check"（入っているかを見るファイル）,
 #  "kind": "zip"（zip をゲームのフォルダへ展開。"zip_needs" の名前が zip に無ければ断る）
 #        | "member"（zip / 7z の中、またはそのファイル自身から "member" の名前のファイルを "to" へ置く）,
-#  "remove"（外すとき消す場所。記録が無くてもこれを消す）}
+#  "remove"（外すとき消す場所。記録が無くてもこれを消す）,
+#  "optional": true（入れなくても MOD を入れられる物。2026-12-24 アームドレモンのため）}
 def prereq_installed(d, pr):
     return all(os.path.exists(gp(d, c)) for c in pr.get("check", []))
 
@@ -173,17 +180,18 @@ def install_prereq(d, pr, path):
         dst = gp(d, pr["to"])
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         low = path.lower()
-        if os.path.basename(path) == want:
+        same_name = lambda n: n.replace("\\", "/").split("/")[-1].lower() == want.lower()   # 大文字・小文字は区別しない（ArmedLemon.TTF など）
+        if same_name(path):
             shutil.copyfile(path, dst)
         elif low.endswith(".zip"):
             with zipfile.ZipFile(path) as z:
-                hit = [n for n in z.namelist() if n.replace("\\", "/").split("/")[-1] == want]
+                hit = [n for n in z.namelist() if same_name(n)]
                 if not hit: raise ValueError(f"この zip の中に {want} がありません")
                 with z.open(hit[0]) as s, open(dst, "wb") as o: shutil.copyfileobj(s, o)
         elif low.endswith(".7z"):
             import py7zr, tempfile
             with py7zr.SevenZipFile(path) as a:
-                hit = [n for n in a.getnames() if n.replace("\\", "/").split("/")[-1] == want]
+                hit = [n for n in a.getnames() if same_name(n)]
                 if not hit: raise ValueError(f"この 7z の中に {want} がありません")
                 with tempfile.TemporaryDirectory() as t:
                     a.extract(path=t, targets=[hit[0]])
@@ -261,12 +269,47 @@ def mod_files(mod):
     out = [tuple(x) for x in mod.get("files", [])]
     t = mod.get("tree")
     if t:
-        root = os.path.join(HERE, t)
-        for dp, _, fns in os.walk(root):
-            for fn in sorted(fns):
-                p = os.path.join(dp, fn)
-                out.append((os.path.relpath(p, HERE), os.path.relpath(p, root).replace("\\", "/")))
+        for rel, _, _ in mod.get("tree_list", []):
+            out.append((os.path.join(t, *rel.split("/")), rel))
     return out
+
+
+MAX_PATH_LEN = 259  # Windows の昔からの上限（260 文字、終わりの印を含む）。これを超えると展開や読み書きに失敗することがある
+
+
+def longest_path(mod):
+    """このフォルダから入れるファイルのうち、いちばん長いパス（文字数, パス）。2026-12-24 ユーザー指示: 長ければ知らせる"""
+    ps = [os.path.join(HERE, "mod.json")] + [os.path.join(HERE, src) for src, _ in mod_files(mod)]
+    return max((len(p), p) for p in ps)
+
+
+def file_hash(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""): h.update(b)
+    return h.hexdigest()
+
+
+def check_files(mod, full=True):
+    """tree_list と、このフォルダの tree の中を比べる。full=False は大きさだけ（速い）。
+    戻り値: (無い, 中身が違う, 一覧に無いファイル)。tree があるのに tree_list が無ければ None"""
+    t = mod.get("tree")
+    if not t: return [], [], []
+    lst = mod.get("tree_list")
+    if lst is None: return None
+    miss, bad = [], []
+    for rel, size, sha in lst:
+        p = os.path.join(HERE, t, *rel.split("/"))
+        if not os.path.isfile(p): miss.append(rel)
+        elif os.path.getsize(p) != size or (full and file_hash(p) != sha): bad.append(rel)
+    known = {rel for rel, _, _ in lst}
+    root = os.path.join(HERE, t)
+    extra = []
+    for dp, _, fns in os.walk(root):
+        for fn in sorted(fns):
+            r = os.path.relpath(os.path.join(dp, fn), root).replace("\\", "/")
+            if r not in known: extra.append(r)
+    return miss, bad, extra
 
 
 def install_mod(d, mod, options=None):
@@ -373,6 +416,39 @@ class App:
         self.read_options()
         self.build_steps()
         self.say("ゲームのフォルダを自動で探しました: " + (self.game.get() or "見つかりませんでした。手順 1 で選んでください。"))
+        self.report_files(full=False)
+        self.warn_long_path()
+
+    def warn_long_path(self):
+        n, p = longest_path(self.mod)
+        if n <= MAX_PATH_LEN: return
+        msg = (f"このインストーラーのフォルダのパスが長すぎます。\n\n"
+               f"いちばん長いファイルのパスが {n} 文字あり、Windows の上限 {MAX_PATH_LEN + 1} 文字を超えています。"
+               f"zip の展開やファイルの読み込みに失敗することがあります。\n\n"
+               f"zip を C:\\HighlandSongJa のような短いフォルダに展開し直してから、そこのインストーラーを使ってください。\n\n"
+               f"今のフォルダ:\n{HERE}（{len(HERE)} 文字）")
+        self.say(msg.replace("\n\n", " ").replace("\n", " "))
+        self.root.after(200, lambda: messagebox.showwarning("フォルダのパスが長すぎます", msg))
+
+    def report_files(self, full):
+        """files の中身を一覧と比べて知らせる。入れてよければ True"""
+        t = self.mod.get("tree") or "files"
+        if full:
+            self.say(f"{t} フォルダのファイルを、一覧の大きさと SHA-256 で確かめています…"); self.root.update()
+        r = check_files(self.mod, full)
+        if r is None:
+            self.say(f"mod.json に {t} の一覧（tree_list）がありません。配布された zip を展開し直してください。"); return False
+        miss, bad, extra = r
+        show = lambda xs: "、".join(xs[:5]) + (f" ほか {len(xs) - 5} 個" if len(xs) > 5 else "")
+        if extra:
+            self.say(f"{t} フォルダに、一覧に無いファイルが {len(extra)} 個あります。これはゲームへ写しません: {show(extra)}")
+        if miss or bad:
+            if miss: self.say(f"{t} フォルダに無いファイルが {len(miss)} 個あります: {show(miss)}")
+            if bad: self.say(f"中身が配布したときと違うファイルが {len(bad)} 個あります: {show(bad)}")
+            self.say("zip を展開し直してから、もう一度試してください。"); return False
+        n = len(self.mod.get("tree_list", []))
+        self.say(f"{t} フォルダの {n} 個のファイルを確かめました（{'大きさと SHA-256' if full else '大きさ。入れる前に SHA-256 でも確かめます'}）。問題ありません。")
+        return True
 
     def say(self, s):
         self.log.insert("end", time.strftime("%H:%M:%S ") + s + "\n"); self.log.see("end")
@@ -397,11 +473,13 @@ class App:
             ttk.Button(r, text="配布ページを開く", command=lambda: webbrowser.open(BEPINEX_PAGE)).pack(side="left", padx=4)
             ttk.Button(r, text="ダウンロードした zip を選んで入れる", command=self.do_bepinex).pack(side="left")
             for pr in self.prereqs:
-                r, self.marks[pr["key"]] = self.row(no, f"{pr['name']} をインストール"); no += 1
+                r, self.marks[pr["key"]] = self.row(no, f"{pr['name']} をインストール" + ("（入れなくてもよい）" if pr.get("optional") else "")); no += 1
                 ttk.Button(r, text="配布ページを開く", command=lambda u=pr["page"]: webbrowser.open(u)).pack(side="left", padx=4)
                 ttk.Button(r, text="ダウンロードしたファイルを選んで入れる", command=lambda p=pr: self.do_prereq(p)).pack(side="left")
                 if pr.get("hint"):
                     ttk.Label(self.steps, text="　選ぶもの: " + pr["hint"], font=("Yu Gothic UI", 9), foreground="#555").grid(row=self.r, column=1, columnspan=2, sticky="w"); self.r += 1
+                if pr.get("note"):   # 勧める理由など（2026-12-24 ユーザー指示: アームドレモンに「※お勧めです…」）
+                    ttk.Label(self.steps, text="　" + pr["note"], font=("Yu Gothic UI", 9), foreground="#a04000", wraplength=560, justify="left").grid(row=self.r, column=1, columnspan=2, sticky="w"); self.r += 1
             r, self.marks["mod"] = self.row(no, f"{self.mod['name']} をインストール"); no += 1
             ttk.Button(r, text="入れる", command=self.do_mod).pack(side="left", padx=4)
             self.option_rows()
@@ -511,6 +589,7 @@ class App:
             self.say(f"BepInEx：{os.path.basename(z)} を、ゲームのフォルダ（{d}）に展開しました（新しく置いたファイル {n} 個）。")
         except Exception as e:
             self.say(f"BepInEx：入れられませんでした。{e}")
+            messagebox.showerror("BepInEx を入れられませんでした", f"{os.path.basename(z)}\n\n{e}")
         self.refresh()
 
     def do_prereq(self, pr):
@@ -525,14 +604,16 @@ class App:
             self.say(f"{pr['name']}：{os.path.basename(p)} から入れました（新しく置いたファイル {len(added)} 個）。")
         except Exception as e:
             self.say(f"{pr['name']}：入れられませんでした。{e}")
+            messagebox.showerror(f"{pr['name']} を入れられませんでした", f"{os.path.basename(p)}\n\n{e}")
         self.refresh()
 
     def do_mod(self):
         d = self.ready()
         if not d: return
         if not bepinex_installed(d): self.say("先に BepInEx を入れてください。"); return
-        miss = [pr["name"] for pr in self.prereqs if not prereq_installed(d, pr)]
+        miss = [pr["name"] for pr in self.prereqs if not pr.get("optional") and not prereq_installed(d, pr)]
         if miss: self.say("先に " + "・".join(miss) + " を入れてください。"); return
+        if not self.report_files(full=True): return
         try:
             done = install_mod(d, self.mod, [v.get() for v in self.opts])
             self.say(f"{self.mod['name']}：{len(done)} 個のファイルをゲームのフォルダにコピーしました。"
@@ -541,6 +622,7 @@ class App:
                 self.say(f"　設定「{op['label']}」: {'オン' if v.get() else 'オフ'}")
         except Exception as e:
             self.say(f"{self.mod['name']}：入れられませんでした。{e}")
+            messagebox.showerror(f"{self.mod['name']} を入れられませんでした", str(e))
         self.refresh()
 
     def undo_mod(self):

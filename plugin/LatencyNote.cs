@@ -58,9 +58,14 @@ namespace HighlandSongJa
                 }
                 if (_src == null) return;
                 if (_note == null) Make();
-                if (Math.Abs(_note.fontSize - _src.fontSize * SizeRatio) > 0.01f) _note.fontSize = _src.fontSize * SizeRatio;
+                // 要素の倍率（font_tryout の「大きさ（倍）」）も掛ける。前は毎フレーム文の大きさ×SizeRatio に戻し、倍率が効かなかった（12-24 Gemini の指摘）
+                float wantSize = _src.fontSize * SizeRatio * (ElementFonts.XuTranslating() ? ElementFonts.ScaleFor(ElementFonts.PathOf(_note.transform)) : 1f);
+                if (Math.Abs(_note.fontSize - wantSize) > 0.01f) _note.fontSize = wantSize;
                 string s = Text();
-                if (_note.text != s) _note.text = s;
+                // 2026-12-23 要素「ヘッドホンの画面の調整済みの値」のフォントが写真では文と同じ Regular だった:
+                //   部品を足したとき（AddComponent）に要素のフォントが当たり、そのあと Make が文のフォントを入れ直していた（推測）。
+                //   字を入れるたびに要素のフォントを当て直す（原文の表示のときは ElementFonts が元に戻す）
+                if (_note.text != s) { _note.text = s; ElementFonts.Apply(_note); }
                 if (!_logged) { _logged = true; Plugin.I.Info("ヘッドホンの画面に出す: " + s); }
                 Place();
                 if (Calibration.AutoCheck.Value && !_shot && rem.groupAlpha >= 0.99f && Calibration.ShotDir != null)

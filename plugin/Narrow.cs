@@ -45,6 +45,7 @@ namespace HighlandSongJa
             try
             {
                 if (value == null || value.IndexOf("<link=\"縮", StringComparison.Ordinal) < 0) return;
+                using var _prof = Prof.S("Narrow.TextPrefix");
                 value = Mark.Replace(value, m => m.Value + "<mspace=" + RatioOf(m.Groups[1].Value).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture) + "em>");
                 value = MarkEnd.Replace(value, m => m.Groups[1].Value.EndsWith("</mspace>") ? m.Value : m.Groups[1].Value + "</mspace></link>");
             }
@@ -60,6 +61,7 @@ namespace HighlandSongJa
             {
                 var ti = t.textInfo;
                 if (ti == null || ti.linkCount == 0) return;
+                using var _prof = Prof.S("Narrow.OnTextChanged");
                 bool changed = false;
                 for (int L = 0; L < ti.linkCount; L++)
                 {

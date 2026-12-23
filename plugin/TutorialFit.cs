@@ -83,7 +83,7 @@ namespace HighlandSongJa
             foreach (char ch in s) if ((ch >= '\u3040' && ch <= '\u30FF') || (ch >= '\u4E00' && ch <= '\u9FFF')) return true;
             return false;
         }
-        static string ClauseWrap(TMP_Text t, string s, float width)
+        internal static string ClauseWrap(TMP_Text t, string s, float width)
         {
             if (string.IsNullOrEmpty(s) || s.Contains("<nobr>") || !HasJa(s)) return s;
             var sb = new System.Text.StringBuilder(s.Length + 64);

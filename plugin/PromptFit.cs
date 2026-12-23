@@ -16,8 +16,8 @@ namespace HighlandSongJa
         static readonly HashSet<int> _logged = new HashSet<int>();
         static readonly HashSet<string> _seen = new HashSet<string>();
 
-        // 重さの直し: 測ると、この処理が 1 秒あたり 105ms・1 回で最大 86ms を使い、毎秒の引っかかりの原因だった
-        //   （perf\prof_20261212_012633.tsv）。決まりは変えずに速くする:
+        // 重さの直し: 測ると、この処理が 1 秒あたり 105ms・1 回で最大 86ms を使い、毎秒の引っかかりの原因だった。
+        //   決まりは変えずに速くする:
         //   1. 字・フォント・幅が、前に「直す必要なし」と確かめたときと同じなら測り直さない（_ok）
         //   2. 全部を探す（FindObjectsOfType）のをやめ、ButtonPrompt・ActionIconView が出たとき（OnEnable）に覚えたものだけを見る
         static readonly HashSet<ButtonPrompt> _prompts = new HashSet<ButtonPrompt>();

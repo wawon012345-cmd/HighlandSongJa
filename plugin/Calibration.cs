@@ -407,7 +407,7 @@ namespace HighlandSongJa
             if (_overlay != null) _overlay.SetActive(on);
         }
 
-        static void OriginalMode(bool on, ref bool xu)
+        internal static void OriginalMode(bool on, ref bool xu)
         {
             if (on) { ElementFonts.Suspended = true; xu = XuSetTranslated(false); GaelicName.ShowOriginal = true; OverlayVisible(false); }
             else { if (xu) XuSetTranslated(true); GaelicName.ShowOriginal = false; ElementFonts.Suspended = false; OverlayVisible(true); }

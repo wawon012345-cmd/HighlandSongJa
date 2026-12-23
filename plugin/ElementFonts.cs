@@ -24,7 +24,8 @@ namespace HighlandSongJa
     {
         // 原文のフォントも使えるように: game はゲームの中のフォント（TMP_FontAsset）の名前。ファイルの代わりに名前で探す
         // quote は “ ” ‘ ’ の外側の空きを詰める量（字の大きさが単位。0 で詰めない）
-        [Serializable] public class FontDef { public string name; public string file; public int index; public string game; public float quote; }
+        // atlas は字の画像の縦横（px。0 は 4096）。2026-12-22 ユーザー了承: 実際に使う字の数に合わせて小さくし、メモリと字を足すときの重さを減らす
+        [Serializable] public class FontDef { public string name; public string file; public int index; public string game; public float quote; public int atlas; }
         // 要素ごとに 位置のずれ（dx・dy。字の大きさが単位、右・下が正）・行の間（line）・字の間（char。どちらも字の大きさの 1/100）
         [Serializable] public class ElementDef { public string name; public string match; public string os; public string bundled; public float scale = 1f; public float fitMin; public bool noWrap;
                                                  public float dx, dy, line, charSp, rot;
@@ -87,7 +88,11 @@ namespace HighlandSongJa
             h.Patch(AccessTools.Method(t, "LoadFontFace", new[] { typeof(Font) }), new HarmonyMethod(typeof(ElementFonts), nameof(LoadPrefix1)));
             h.Patch(AccessTools.Method(t, "LoadFontFace", new[] { typeof(Font), typeof(int), typeof(int) }), new HarmonyMethod(typeof(ElementFonts), nameof(LoadPrefix3)));
             h.Patch(AccessTools.Method(typeof(TextMeshProUGUI), "OnEnable"), postfix: new HarmonyMethod(typeof(ElementFonts), nameof(OnEnablePostfix)));
+            h.Patch(AccessTools.Method(typeof(TextMeshPro), "OnEnable"), postfix: new HarmonyMethod(typeof(ElementFonts), nameof(OnEnable3DPostfix)));
             TMPro_EventManager.TEXT_CHANGED_EVENT.Add(OnTextChanged);   // 英語のまま出る文は原本のフォントに
+            var addChar = AccessTools.Method(typeof(TMP_FontAsset), "TryAddCharacterInternal", new[] { typeof(uint), typeof(TMP_Character).MakeByRefType() });
+            if (addChar != null) h.Patch(addChar, postfix: new HarmonyMethod(typeof(ElementFonts), nameof(AddCharPostfix)));
+            else Log("TryAddCharacterInternal が無いので、字を足せなかったときのログは出ない");
             h.Patch(AccessTools.PropertySetter(typeof(TMP_Text), "fontSharedMaterial"), prefix: new HarmonyMethod(typeof(ElementFonts), nameof(SetSharedMaterialPrefix)));
             // 日記の発見は、ゲームが英語の文をそのまま
             //   GetPreferredValues に渡して項目の高さを決める（JournalController.CalculateLayout_Discoveries）。XUnity が訳すのは表示する字だけなので、
@@ -102,24 +107,28 @@ namespace HighlandSongJa
         {
             KeyValuePair<string, int> f;
             if (font == null || !FileFonts.TryGetValue(font, out f)) return true;
+            using var _prof = Prof.S("フォントのファイルを開く");
             __result = FontEngine.LoadFontFace(f.Key, pointSize, f.Value); return false;
         }
         static bool LoadPrefix1(Font font, ref FontEngineError __result)
         {
             KeyValuePair<string, int> f;
             if (font == null || !FileFonts.TryGetValue(font, out f)) return true;
+            using var _prof = Prof.S("フォントのファイルを開く");
             __result = FontEngine.LoadFontFace(f.Key, 90, f.Value); return false;
         }
         static bool LoadPrefix3(Font font, int pointSize, int faceIndex, ref FontEngineError __result)
         {
             KeyValuePair<string, int> f;
             if (font == null || !FileFonts.TryGetValue(font, out f)) return true;
+            using var _prof = Prof.S("フォントのファイルを開く");
             __result = FontEngine.LoadFontFace(f.Key, pointSize, f.Value); return false;
         }
 
         // フォント.json を読み、要素ごとに使うフォントを決める（F9 でも呼ぶ）
         internal static void Load()
         {
+            _loadGen++;   // 走っている先入れは次のフレームで止まる（F9 で読み直したら新しい設定で入れ直す）
             ElementOf.Clear(); LoggedElement.Clear();   // AdjBase・OrigFontOf は残す（F9 で読み直しても二重に足さない）
             LastApplied.Clear();   // 設定が変わったので、同じ文でも当て直す
             _set = null; _asset = null;
@@ -145,11 +154,14 @@ namespace HighlandSongJa
                 Log($"{e.name}: {_which[i]}" + (!string.IsNullOrEmpty(e.en) ? $"（英字は {(e.en == "@orig" ? "元のゲームのフォント" : e.en)}）" : "") + $" 倍率 {e.scale}" + (e.fitMin > 0 ? $" 入らないときは {e.fitMin} まで縮める" : "")
                     + (HasAdj(e) ? $" ずれ 横 {e.dx} 縦 {e.dy} 字、行の間 +{e.line}、字の間 +{e.charSp}、傾き +{e.rot}°" : ""));
             }
-            // fonts のフォントを全部 TMP に登録し、訳の中で <font="HSJ <名前>"> と書けるようにする
-            //   OS にあればそれ、無ければ fonts フォルダの同梱のもの
-            var tags = new List<string>();
+            // 訳の中で <font="HSJ <名前>"> と書けるようにする（OS にあればそれ、無ければ fonts フォルダの同梱のもの）
+            //   2026-12-22 ユーザー了承: 前は fonts のフォントを全部その場で作って登録していたため、どこにも使わない Klee One（教科書体の代わり）の
+            //   字の画像まで作られていた。要素で作ったものだけ登録し、ほかはタグで名指しされたとき（TMP_Text.OnFontAssetRequest）に作る
+            var tags = new List<string>(); var later = new List<string>();
+            TagFonts.Clear();
             foreach (var fd in _set.fonts ?? new FontDef[0])
             {
+                if (!string.IsNullOrEmpty(fd.game)) continue;
                 string file = OsFile(fd);
                 if (file == null && !string.IsNullOrEmpty(fd.file))
                 {
@@ -157,13 +169,128 @@ namespace HighlandSongJa
                     if (File.Exists(p)) file = p;
                 }
                 if (file == null) continue;
-                var fa = Make(fd, file);
-                if (fa == null) continue;
-                MaterialReferenceManager.AddFontAsset(fa);
-                tags.Add(fa.name);
+                TMP_FontAsset fa;
+                if (Made.TryGetValue(file + "|" + fd.index, out fa) && fa != null) { MaterialReferenceManager.AddFontAsset(fa); tags.Add(fa.name); }
+                else { TagFonts["HSJ " + fd.name] = new KeyValuePair<FontDef, string>(fd, file); later.Add("HSJ " + fd.name); }
             }
-            Log("訳の <font> で使える名前: " + string.Join(" / ", tags.ToArray()));
+            if (!_tagHooked) { TMP_Text.OnFontAssetRequest += OnFontAssetRequest; _tagHooked = true; }
+            Log("訳の <font> で使える名前: " + string.Join(" / ", tags.ToArray()) + (later.Count > 0 ? "（名指しされたときに作る: " + string.Join(" / ", later.ToArray()) + "）" : ""));
             Rescan();
+            Runner.Co(PreloadJournal(_loadGen));
+        }
+
+        // 日記を初めて開いたとき・初めての見出しに入ったときの止まりを減らす: 日記の要素のフォントに、画面の訳で使う日本語の字を先に入れておく。
+        //   字の形を作る処理は 1 字 0.7ms ほどで、初めて開いた瞬間に 300 字以上がまとまっていた。
+        //   2026-12-22 ユーザー了承: 起動直後・調整画面の後（ヘッドホン〜詩）で FPS が 13〜53 に落ちていたため、
+        //   タイトル画面が出て操作を受け付けるようになってから（TitleScreen.allowInput。1 秒のフェードインの後）始める。
+        //   2026-12-22 夜 ユーザー了承: 「タイトルで何もしていない間だけ」にする（前の「タイトルが一度出たら最後まで」を置き換え）。
+        //   進めるのは タイトル画面が操作を受け付けていて（allowInput）・設定画面が出ておらず・最後の入力から PreloadIdleSec 経ったフレームだけ。
+        //   タイトルを抜けたら止め、またタイトルに戻ったら続きから。間に合わなかった字は今まで通りその場で入る。
+        //   1 フレームに PreloadBudgetMs まで。1 回の追加にかかる時間の平均を覚え、その 1.5 倍が残りの時間に収まらないときは次のフレームへ回す。
+        const double PreloadBudgetMs = 4;
+        const float PreloadIdleSec = 1f;
+        //   2026-12-22 夜: 前は「走っている印 _preloading」で二重に始めないようにしていたが、F9 で読み直すと古い設定のまま続き、新しい設定では入らなかった。
+        //   読み直すたびに増える番号に置き換え、自分の番号でなくなった先入れは抜ける
+        static int _loadGen;
+        static float _lastInput;
+        static Vector3 _lastMouse;
+
+        /// <summary>タイトル画面で何もしていない（先入れを進めてよい）フレームか。入力があった時刻もここで覚える</summary>
+        static bool TitleIdle()
+        {
+            float now = Time.realtimeSinceStartup;
+            bool input = false;
+            try
+            {
+                var mp = Input.mousePosition;
+                if (Input.anyKey || (mp - _lastMouse).sqrMagnitude > 4f || Input.mouseScrollDelta.sqrMagnitude > 0f) input = true;   // ホイールも操作に数える
+                _lastMouse = mp;
+                if (MonoSingleton<GameInput>.isInstantiated
+                    && (GameInput.move2d.sqrMagnitude > 0.04f || GameInput.selectUp || GameInput.selectDown || GameInput.selectLeft || GameInput.selectRight
+                        || GameInput.selectMenuitemHeld || GameInput.rawBackWasPressed || GameInput.jumpHeld))
+                    input = true;
+            }
+            catch { }
+            if (input) _lastInput = now;
+            var ts = MonoSingleton<TitleScreen>.isInstantiated ? MonoSingleton<TitleScreen>.instance : null;
+            if (ts == null || !ts.allowInput) return false;
+            if (MonoSingleton<SettingsScreen>.isInstantiated && MonoSingleton<SettingsScreen>.instance.visible) return false;
+            return now - _lastInput >= PreloadIdleSec;
+        }
+
+        static IEnumerator PreloadJournal(int gen)
+        {
+            yield return null;
+            float tw = Time.realtimeSinceStartup;
+            _lastInput = tw;
+            while (!TitleIdle()) { if (gen != _loadGen) yield break; yield return null; }
+            if (gen != _loadGen) yield break;
+            Log($"日記の字を先に入れる: タイトル画面で何もしていない状態を待った {Time.realtimeSinceStartup - tw:F1} 秒（起動から {Time.realtimeSinceStartup:F0} 秒）");
+            var fonts = new List<TMP_FontAsset>();
+            string chars = "";
+            try
+            {
+                var tables = new HashSet<object>();   // 字の表を共有するフォントは 1 回だけ
+                for (int i = 0; _set != null && i < _set.elements.Length; i++)
+                {
+                    KeyValuePair<FontDef, string> src;
+                    // 2026-12-22 ユーザー了承: 画面の訳の字を全部（約 820 種）入れるので、字の画像が 4096 の書体だけ（今は Yomogi＝日記の本文・タブ）。
+                    //   小さくした書体（851 手書き雑＝見出し・全般、教科書体＝ページ番号など）に入れると入りきらず、要る字が出なくなる
+                    if (_set.elements[i].name.StartsWith("日記", StringComparison.Ordinal) && _asset[i] != null && OurAssets.Contains(_asset[i])
+                        && BaseOf.TryGetValue(_asset[i], out src) && AtlasSize(src.Key) >= 4096 && tables.Add(_asset[i].characterLookupTable))
+                        fonts.Add(_asset[i]);
+                }
+                // 手元では HighlandUI.txt、配る版では ui_hash.tsv（どちらも訳は日本語のまま入っている）
+                var set = new HashSet<char>();
+                foreach (var p in new[] { Path.Combine(BepInEx.Paths.BepInExRootPath, @"Translation\ja\Text\HighlandUI.txt"), Path.Combine(Path.GetDirectoryName(_dir), "ui_hash.tsv") })
+                    if (File.Exists(p))
+                        foreach (var line in File.ReadAllLines(p, Encoding.UTF8))
+                            if (!line.StartsWith("//", StringComparison.Ordinal))
+                                foreach (char c in line)
+                                    // 12-22 夜: 記号（… — ’ “ ” → ① ○ ✓ など）も入れる。フォントに無い字は TryAddCharacters が飛ばすだけ
+                                    if (c >= '\u3000' && c <= '\u9FFF' || c >= '\uFF01' && c <= '\uFF5E'
+                                        || c >= '\u2010' && c <= '\u2027' || c >= '\u2190' && c <= '\u21FF' || c >= '\u2460' && c <= '\u27BF') set.Add(c);
+                var a = new char[set.Count]; set.CopyTo(a); Array.Sort(a); chars = new string(a);
+            }
+            catch (Exception e) { Log("日記の字を先に入れる準備で失敗 " + e.Message); }
+            var sw = new System.Diagnostics.Stopwatch(); double busy = 0, worst = 0; int added = 0;
+            float t0 = Time.realtimeSinceStartup;
+            const int step = 2;
+            var one = new System.Diagnostics.Stopwatch(); double oneMax = 0, oneSum = 0; int calls = 0;
+            int paused = 0; float pausedSec = 0;
+            foreach (var fa in fonts)
+                for (int i = 0; i < chars.Length;)
+                {
+                    if (gen != _loadGen) { Log("日記の字の先入れ: 設定を読み直したので止めた（新しい設定で入れ直す）"); yield break; }
+                    if (fa == null) break;
+                    // タイトルで何もしていない間だけ進める（調整画面・ゲーム中・メニュー操作中は待つ）
+                    if (!TitleIdle())
+                    {
+                        float tp = Time.realtimeSinceStartup;
+                        while (!TitleIdle()) { if (gen != _loadGen) yield break; yield return null; }
+                        paused++; pausedSec += Time.realtimeSinceStartup - tp;
+                    }
+                    sw.Restart();
+                    bool first = true;
+                    using (Prof.S("ElementFonts.日記の字を先に入れる"))
+                        // 1 回目は必ず行う。2 回目からは、これまでの 1 回の平均の 1.5 倍が残りの時間に収まるときだけ
+                        //   12-22 夜: 前は「これまでの最長」で決めていた。最長は一度大きくなると下がらず、ほぼ毎フレーム 2 字で止まっていた（6.1 秒・803 字）
+                        while (i < chars.Length && (first || sw.Elapsed.TotalMilliseconds + 1.5 * oneSum / calls <= PreloadBudgetMs))
+                        {
+                            first = false;
+                            var part = chars.Substring(i, Math.Min(step, chars.Length - i)); i += step;
+                            string missing;
+                            int before = fa.characterLookupTable.Count;
+                            one.Restart();
+                            try { fa.TryAddCharacters(part, out missing); } catch (Exception e) { Log($"{fa.name}: 字を先に入れられない {e.Message}"); i = chars.Length; }
+                            double ms = one.Elapsed.TotalMilliseconds;
+                            oneMax = Math.Max(oneMax, ms); oneSum += ms; calls++;
+                            added += fa.characterLookupTable.Count - before;
+                        }
+                    busy += sw.Elapsed.TotalMilliseconds; worst = Math.Max(worst, sw.Elapsed.TotalMilliseconds);
+                    yield return null;
+                }
+            Log($"日記の字を先に入れた: 字 {chars.Length} 種 × フォント {fonts.Count}、足した字 {added}（処理 {busy:F0}ms、1 フレームで最長 {worst:F1}ms、1 回（{step} 字）の最長 {oneMax:F1}ms・{calls} 回、終わるまで {Time.realtimeSinceStartup - t0:F1} 秒（うち操作・タイトルの外で待った {paused} 回 {pausedSec:F1} 秒）、起動から {Time.realtimeSinceStartup:F0} 秒）、1 回の平均 {(calls > 0 ? oneSum / calls : 0):F2}ms");
         }
 
         // フォント.json を読む（JsonUtility では elements を読めなかったので、小さな読み取りに置き換え）
@@ -179,7 +306,7 @@ namespace HighlandSongJa
                 foreach (var x in (List<object>)o)
                 {
                     var d = x as Dictionary<string, object>; if (d == null) continue;
-                    fl.Add(new FontDef { name = Str(d, "name"), file = Str(d, "file"), index = (int)Num(d, "index", 0), game = Str(d, "game"), quote = (float)Num(d, "quote", 0) });
+                    fl.Add(new FontDef { name = Str(d, "name"), file = Str(d, "file"), index = (int)Num(d, "index", 0), game = Str(d, "game"), quote = (float)Num(d, "quote", 0), atlas = (int)Num(d, "atlas", 0) });
                 }
             var el = new List<ElementDef>();
             if (root.TryGetValue("elements", out o) && o is List<object>)
@@ -286,14 +413,23 @@ namespace HighlandSongJa
             return null;
         }
 
-        // OS のフォント: 書いてある場所、無ければ Windows のフォントのフォルダ（全員用・自分用）でファイル名を探す
+        // OS のフォント: 書いてある場所、無ければ Windows のフォントのフォルダ（全員用・自分用）、
+        //   ゲームの BepInEx\fonts（2026-12-24 ユーザー指示: インストーラーが、遊ぶ人がダウンロードしたアームドレモンをここに置く）でファイル名を探す
         static string OsFile(FontDef f)
         {
             if (string.IsNullOrEmpty(f.file)) return null;
-            if (Path.IsPathRooted(f.file) && File.Exists(f.file)) return f.file;
             string name = Path.GetFileName(f.file);
+            if (Path.IsPathRooted(f.file) && File.Exists(f.file))
+            {
+                // 同じ名前・同じ大きさのものが fonts フォルダにあれば、そちらを読む。字を足すたびにファイルを読むので、
+                //   場所が遅いディスクだと 1 字で 150ms 以上止まることがあった
+                var own = Path.Combine(_dir, name);
+                try { if (File.Exists(own) && new FileInfo(own).Length == new FileInfo(f.file).Length) return own; } catch { }
+                return f.file;
+            }
             foreach (var d in new[] { Environment.GetFolderPath(Environment.SpecialFolder.Fonts),
-                                      Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Microsoft\Windows\Fonts") })
+                                      Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Microsoft\Windows\Fonts"),
+                                      Path.Combine(BepInEx.Paths.BepInExRootPath, "fonts") })
             {
                 var p = Path.Combine(d, name);
                 if (File.Exists(p)) return p;
@@ -312,6 +448,48 @@ namespace HighlandSongJa
         }
 
         static readonly HashSet<TMP_FontAsset> OurAssets = new HashSet<TMP_FontAsset>();
+#if HSJ_PROF
+        // 開発版だけ: 自前の字の画像（1 枚 4096×4096、読める画像なので CPU と GPU に 16MB ずつ）がどれだけ埋まっているか。
+        //   画像を小さくできるかの判断に使う。字の画像ごとに 1 行（共有している写しは、字の数が一番多いフォントの名前で）
+        internal static void AtlasReport(string path, float now)
+        {
+            try
+            {
+                var best = new Dictionary<int, TMP_FontAsset>();
+                var users = new Dictionary<int, int>();
+                foreach (var fa in OurAssets)
+                {
+                    if (fa == null || fa.atlasTextures == null || fa.atlasTextures.Length == 0 || fa.atlasTextures[0] == null) continue;
+                    int id = fa.atlasTextures[0].GetInstanceID();
+                    TMP_FontAsset b;
+                    if (!best.TryGetValue(id, out b) || (fa.glyphTable != null && b.glyphTable != null && fa.glyphTable.Count > b.glyphTable.Count)) best[id] = fa;
+                    int u; users.TryGetValue(id, out u); users[id] = u + 1;
+                }
+                var sb = new StringBuilder();
+                if (!File.Exists(path)) sb.Append("時刻\t起動からの秒\tフォント\t画像の枚数\t幅\t高さ\t読める\t字の形の数\t字の数\t使っている高さpx\t使っている高さ%\t字の面積%\tこの画像を使うフォントの数\n");
+                foreach (var kv in best)
+                {
+                    var fa = kv.Value; var tex = fa.atlasTextures[0];
+                    int maxY = 0; long area = 0; int pad = fa.atlasPadding;
+                    if (fa.glyphTable != null)
+                        foreach (var g in fa.glyphTable)
+                        {
+                            var r = g.glyphRect;
+                            if (r.width <= 0 || r.height <= 0) continue;
+                            maxY = Math.Max(maxY, r.y + r.height + pad);
+                            area += (long)(r.width + pad * 2) * (r.height + pad * 2);
+                        }
+                    sb.Append(DateTime.Now.ToString("HH:mm:ss")).Append('\t').Append(now.ToString("F0")).Append('\t').Append(fa.name).Append('\t')
+                      .Append(fa.atlasTextureCount).Append('\t').Append(tex.width).Append('\t').Append(tex.height).Append('\t').Append(tex.isReadable ? "はい" : "いいえ").Append('\t')
+                      .Append(fa.glyphTable != null ? fa.glyphTable.Count : 0).Append('\t').Append(fa.characterTable != null ? fa.characterTable.Count : 0).Append('\t')
+                      .Append(maxY).Append('\t').Append((100.0 * maxY / tex.height).ToString("F1")).Append('\t')
+                      .Append((100.0 * area / ((long)tex.width * tex.height)).ToString("F1")).Append('\t').Append(users[kv.Key]).Append('\n');
+                }
+                File.AppendAllText(path, sb.ToString(), new UTF8Encoding(false));
+            }
+            catch (Exception e) { Log("字の画像の埋まり具合を書けなかった " + e.Message); }
+        }
+#endif
         static readonly Dictionary<TMP_FontAsset, KeyValuePair<FontDef, string>> BaseOf = new Dictionary<TMP_FontAsset, KeyValuePair<FontDef, string>>();
         static readonly Dictionary<TMP_FontAsset, TMP_FontAsset> MatchOrigOf = new Dictionary<TMP_FontAsset, TMP_FontAsset>();   // 合わせた写し → 元のゲームのフォント
 
@@ -416,8 +594,8 @@ namespace HighlandSongJa
             catch (Exception e) { Log($"{f.name}: 引用符を詰めるのに失敗 {e.Message}"); }
         }
 
-        // 訳の「」」の後に入れた幅のない空白（U+200B。ゲームに折ってよい所を教える）が、フォントの字では幅を持ち、空きに見えた
-        //   （F11 20261212_000811「外壁」 と」）。この字の送りと形を 0 にする
+        // 訳の「」」の後に入れた幅のない空白（U+200B。ゲームに折ってよい所を教える）が、フォントの字では幅を持ち、空きに見えていた。
+        //   この字の送りと形を 0 にする
         static void ZeroWidthSpace(TMP_FontAsset fa, FontDef f)
         {
             try
@@ -486,17 +664,71 @@ namespace HighlandSongJa
             catch (Exception e) { Log("フォントを写せなかった " + file + " " + e.Message); return file; }
         }
 
+        // タグで名指しされたときに作るフォント（"HSJ 名前" → フォントの定義とファイル）
+        static readonly Dictionary<string, KeyValuePair<FontDef, string>> TagFonts = new Dictionary<string, KeyValuePair<FontDef, string>>();
+        static bool _tagHooked;
+        static TMP_FontAsset OnFontAssetRequest(int hash, string name)
+        {
+            try
+            {
+                foreach (var kv in TagFonts)
+                    if (kv.Key == name || TMP_TextUtilities.GetSimpleHashCode(kv.Key) == hash)
+                    {
+                        var fa = Make(kv.Value.Key, kv.Value.Value);
+                        Log($"訳の <font> で名指しされたので作った: {kv.Key}");
+                        return fa;   // TMP が MaterialReferenceManager に登録する
+                    }
+            }
+            catch (Exception e) { Log("名指しされたフォントを作れなかった " + name + " " + e.Message); }
+            return null;
+        }
+
+        static int AtlasSize(FontDef f) { return f.atlas > 0 ? f.atlas : 4096; }
+
+        /// <summary>字の画像のうち字の形が占める面積の割合（%。字の間の余白も含む）</summary>
+        static double AtlasAreaPct(TMP_FontAsset fa)
+        {
+            var tex = fa.atlasTextures != null && fa.atlasTextures.Length > 0 ? fa.atlasTextures[0] : null;
+            if (tex == null || fa.glyphTable == null) return 0;
+            long area = 0; int pad = fa.atlasPadding;
+            foreach (var g in fa.glyphTable)
+            {
+                var r = g.glyphRect;
+                if (r.width > 0 && r.height > 0) area += (long)(r.width + pad * 2) * (r.height + pad * 2);
+            }
+            return 100.0 * area / ((long)tex.width * tex.height);
+        }
+
+        // 字の画像を小さくしたので、入りきらずに字を足せなかったときはログに出す（同じ書体・同じ字は 1 回だけ）。
+        //   フォントにもともと無い字でも出る（そのときは面積が小さいままなので見分けられる）
+        static readonly HashSet<string> AddFailLogged = new HashSet<string>();
+        static void AddCharPostfix(TMP_FontAsset __instance, uint unicode, bool __result)
+        {
+            try
+            {
+                if (__result || !OurAssets.Contains(__instance) || unicode < 0x20) return;
+                var c = char.ConvertFromUtf32((int)unicode);
+                var key = (__instance.atlasTextures != null && __instance.atlasTextures.Length > 0 && __instance.atlasTextures[0] != null ? __instance.atlasTextures[0].GetInstanceID() : 0) + "|" + c;
+                if (!AddFailLogged.Add(key) || AddFailLogged.Count > 200) return;
+                var tex = __instance.atlasTextures[0];
+                Log($"字を足せなかった: {__instance.name} 「{c}」（U+{unicode:X4}、字の画像 {tex.width}×{tex.height}、字の面積 {AtlasAreaPct(__instance):F0}%、字の形 {__instance.glyphTable.Count}）");
+            }
+            catch { }
+        }
+
         static TMP_FontAsset Make(FontDef f, string file, TMP_FontAsset match = null)
         {
             string key = file + "|" + f.index + (match != null ? "|" + match.name : "");
             TMP_FontAsset fa;
             if (Made.TryGetValue(key, out fa)) return fa;
+            using var _prof = Prof.S("ElementFonts.フォントを作る");
             try
             {
                 var font = new Font("HSJ_file_" + f.name);
                 FileFonts[font] = new KeyValuePair<string, int>(AsciiPath(file), f.index);
                 // 1024・90pt では 80 字ほどで 1 枚目が溢れ、2 枚目の字が崩れた（推測）→ 4096・64pt（1 枚に数千字）
-                fa = TMP_FontAsset.CreateFontAsset(font, 64, 6, GlyphRenderMode.SDFAA, 4096, 4096, AtlasPopulationMode.Dynamic, true);
+                int size = AtlasSize(f);
+                fa = TMP_FontAsset.CreateFontAsset(font, 64, 6, GlyphRenderMode.SDFAA, size, size, AtlasPopulationMode.Dynamic, true);
                 if (fa == null) { Log($"{f.name}: フォントを作れない（{file} 書体 {f.index}）"); return null; }
                 fa.name = "HSJ " + f.name + (match != null ? " ~" + match.name : "");
                 if (match != null)
@@ -526,7 +758,7 @@ namespace HighlandSongJa
                 foreach (char c in "あア日本語Aa1") if (!fa.characterLookupTable.ContainsKey(c)) missing += c;
                 if (f.quote > 0 && !shared) SqueezeQuotes(fa, f);   // 共有した字の形は、元のフォントで詰めてある
                 ZeroWidthSpace(fa, f);
-                Log($"{f.name}: 作った（{file} 書体 {f.index}、顔 {fa.faceInfo.familyName} {fa.faceInfo.styleName}、試しの字で足せなかった字 [{missing}]"
+                Log($"{f.name}: 作った（字の画像 {size}×{size}、{file} 書体 {f.index}、顔 {fa.faceInfo.familyName} {fa.faceInfo.styleName}、試しの字で足せなかった字 [{missing}]"
                     + (shared ? $"、字の表は {host.name} と共有" : "、字の表は自前") + "）");
                 UnityEngine.Object.DontDestroyOnLoad(fa);
                 Made[key] = fa; OurAssets.Add(fa);
@@ -551,6 +783,7 @@ namespace HighlandSongJa
             long key = ((long)src.GetInstanceID() << 32) | (uint)fa.GetInstanceID();
             Material m;
             if (MatCopies.TryGetValue(key, out m) && m != null) return m;
+            using var _prof = Prof.S("ElementFonts.材質の写しを作る");
             if (src.HasProperty(ShaderUtilities.ID_GradientScale) && target.HasProperty(ShaderUtilities.ID_GradientScale))
             {
                 m = new Material(src) { hideFlags = HideFlags.HideAndDontSave };
@@ -740,6 +973,7 @@ namespace HighlandSongJa
 
         static void MeasurePrefix(TMP_Text __instance, ref string text)
         {
+            if (__instance.transform.root != null && __instance.transform.root.name == "HSJ_Overlay") return;
             using var _prof = Prof.S("ElementFonts.測る");
             try
             {
@@ -834,6 +1068,8 @@ namespace HighlandSongJa
             if (Changed.Count == 0) return;
             using var _prof = Prof.S("ElementFonts.文の変化");
             var list = new List<TMP_Text>(Changed); Changed.Clear();
+            Prof.Count("ElementFonts.文の変化.候補", list.Count);
+            int applied = 0;
             if (LastApplied.Count > 20000) LastApplied.Clear();   // 消えた部品の分がたまり続けないように
             foreach (var c in list)
             {
@@ -842,19 +1078,33 @@ namespace HighlandSongJa
                     if (c == null) continue;
                     int id = c.GetInstanceID();
                     Applied a;
-                    if (LastApplied.TryGetValue(id, out a) && a.text == c.text && a.font == c.font && a.mat == c.fontSharedMaterial) continue;
+                    bool known = LastApplied.TryGetValue(id, out a);
+                    if (known && a.text == c.text && a.font == c.font && a.mat == c.fontSharedMaterial) continue;
+#if HSJ_PROF
+                    // 開発版だけ: 飛ばせずに当て直した部品と、その理由（1 秒 10ms 以上かかり続ける部品を突き止める）
+                    if (Perf.Enabled.Value)
+                    {
+                        string why = !known ? "初めて" : (a.text != c.text ? "文 " : "") + (a.font != c.font ? "フォント " : "") + (a.mat != c.fontSharedMaterial ? "材質 " : "");
+                        Prof.Note(id, c.transform, why, !known ? c.text : a.text + " → " + c.text + "｜" + a.font?.name + " → " + c.font?.name + "｜" + a.mat?.name + " → " + c.fontSharedMaterial?.name);
+                    }
+#endif
                     Apply(c);
+                    applied++;
                     LastApplied[id] = new Applied { text = c.text, font = c.font, mat = c.fontSharedMaterial };
                 }
                 catch (Exception e) { Log("文の変化の当て直しで失敗 " + e.Message); }
             }
+            Prof.Count("ElementFonts.文の変化.実行", applied);
         }
 
         static void OnEnablePostfix(TextMeshProUGUI __instance)
         {
             using var _prof = Prof.S("ElementFonts.OnEnable");
+            Live.Add(__instance);
             try { Apply(__instance); } catch (Exception e) { Log("付け替えで失敗 " + e.Message); }
         }
+        // 画面の UI でない字（TextMeshPro）は、前と同じく見回りで付け替える。ここでは控えに足すだけ
+        static void OnEnable3DPostfix(TextMeshPro __instance) { Live.Add(__instance); }
 
         internal static void Apply(TMP_Text c) { if (c != null) { ZenDigits(c); ApplyText(c, c.text); } }
 
@@ -923,6 +1173,8 @@ namespace HighlandSongJa
             {
                 string p = MatchPath(c.transform);
                 el = -1;
+                // ゲール語名のルビは GaelicName が毎フレーム親と同じフォントにする。ここでも付け替えると毎フレーム取り合いになるので当てない
+                if (c.name != GaelicName.RubyName)
                 for (int i = 0; i < _match.Length; i++) if (!_set.elements[i].jaPart && _match[i].IsMatch(p)) { el = i; break; }
                 ElementOf[id] = el;
             }
@@ -1069,19 +1321,56 @@ namespace HighlandSongJa
             if (Quaternion.Angle(c.rectTransform.localRotation, r) > 0.01f) c.rectTransform.localRotation = r;
         }
 
+        // 表示された字の部品の控え。FindObjectsOfType は読み込まれた物を全部たどるので 1 回 約 28ms かかり、毎秒 1 回コマ落ちしていた
+        //   （調べる処理のほうは 1ms 未満）。表示されたとき（OnEnable）に覚えておき、見回りはこの控えだけを見る。
+        //   全部を探すのは、設定の読み込み・F9・止める／戻すのときだけ（Rescan）
+        static readonly HashSet<TMP_Text> Live = new HashSet<TMP_Text>();
+        static readonly List<TMP_Text> ScanBuf = new List<TMP_Text>();
         static void Rescan()
         {
             if (_asset == null) return;
-            foreach (var c in UnityEngine.Object.FindObjectsOfType<TMP_Text>()) Apply(c);
+            using var _prof = Prof.S("ElementFonts.Rescan");
+            int n = 0;
+            foreach (var c in UnityEngine.Object.FindObjectsOfType<TMP_Text>()) { Live.Add(c); Apply(c); n++; }
+            Prof.Count("ElementFonts.Rescan.件数", n);
         }
 
-        // 1 秒ごとの見回り（ゲームがフォントを付け直したとき・OnEnable を通らずに出たとき用）
+        // 1 秒ごとの見回り（ゲームがフォントを付け直したとき用）。1 フレームに ScanBudgetMs までずつ、何フレームかに分けて調べる
+        const double ScanBudgetMs = 0.5;
+        static int ScanSome(int i)
+        {
+            using var _prof = Prof.S("見回り.分けて");
+            long end = System.Diagnostics.Stopwatch.GetTimestamp() + (long)(ScanBudgetMs / 1000.0 * System.Diagnostics.Stopwatch.Frequency);
+            int scanned = 0, active = 0;
+            while (i < ScanBuf.Count)
+            {
+                var c = ScanBuf[i++];
+                scanned++;
+                try { if (c != null && c.gameObject.activeInHierarchy) { active++; Apply(c); } } catch (Exception e) { Log("見回りで失敗 " + e.Message); }
+                if (System.Diagnostics.Stopwatch.GetTimestamp() >= end) break;
+            }
+            Prof.Count("見回り.走査", scanned);
+            Prof.Count("見回り.有効", active);
+            return i;
+        }
+        static void ScanList()
+        {
+            using var _prof = Prof.S("見回り.控え");
+            Live.RemoveWhere(c => c == null);   // 消えた部品
+            ScanBuf.Clear(); ScanBuf.AddRange(Live);
+        }
         internal static IEnumerator Watch()
         {
             while (true)
             {
                 yield return new WaitForSecondsRealtime(1f);
-                try { Rescan(); } catch (Exception e) { Log("見回りで失敗 " + e.Message); }
+                if (_asset == null) continue;
+                ScanList();
+                for (int i = 0; i < ScanBuf.Count;)
+                {
+                    i = ScanSome(i);
+                    if (i < ScanBuf.Count) yield return null;
+                }
             }
         }
     }

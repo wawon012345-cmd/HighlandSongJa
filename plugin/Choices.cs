@@ -155,6 +155,7 @@ namespace HighlandSongJa
             if (_restoring || Shown.Count == 0) return;
             string want;
             if (!Shown.TryGetValue(__instance, out want)) return;
+            using var _prof = Prof.S("Choices.TextSetPostfix");
             if (__instance == null) { Shown.Remove(__instance); return; }
             string now = __instance.text;
             if (now == want) return;
@@ -211,7 +212,7 @@ namespace HighlandSongJa
                 ja = Plugin.Ruby(Plugin.ItalicMarks(ja));
                 // 英語が引用符でくくってあれば（話す選択肢）、日本語は「」でくくる
                 string s = Plugin.StripTags(en).Trim();
-                if (s.Length > 1 && (s[0] == '“' || s[0] == '"') && !ja.StartsWith("「")) ja = "「" + ja + "」";
+                if (s.Length > 1 && (s[0] == '“' || s[0] == '"')) ja = Plugin.QuoteWhole(ja);
 
                 // 会話の選択肢は英日（方式 Replace と JaOnly のときを除く）
                 bool narrative = __instance.GetComponentInParent<NarrativeChoicesWidget>() != null;
@@ -293,41 +294,63 @@ namespace HighlandSongJa
         //   文を入れ、その後で訳・フォントが変わるので、枠の幅が訳の字と合わず中心がずれる。
         //   毎フレーム、訳の字の幅で 字の枠（幅 = 字の幅）と楕円（幅 = 字の幅＋80）を作り直し、どちらも親の中央、字の枠の上下の中心を楕円に合わせる。
         //   字は枠の中で中央揃えなので、フォント.json の dx・dy（margin でずらす）がそのまま「楕円の中心からのずれ」になる
+        class RunOffCache
+        {
+            public TMP_Text Tmp; public string Text; public TMP_FontAsset Font;
+            public float Size, ParentW, TlW, TlCx, TlCy, BgW, BgCx, BgCy;
+            public UnityEngine.Vector4 Margin;
+        }
+        static readonly Dictionary<ChoicesWidget, RunOffCache> _runOffCache = new Dictionary<ChoicesWidget, RunOffCache>();
+
         internal static void CenterRunOff()
         {
             for (int i = Widgets.Count - 1; i >= 0; i--)
             {
                 var w = Widgets[i];
-                if (w == null) { Widgets.RemoveAt(i); continue; }
+                if (w == null) { _runOffCache.Remove(w); Widgets.RemoveAt(i); continue; }
                 try
                 {
                     if (!w.isActiveAndEnabled) continue;
                     var tl = _runOffText(w); var bg = _runOffBg(w);
                     var tmp = tl != null ? tl.textMeshPro : null;
                     if (tmp == null || bg == null || !tmp.isActiveAndEnabled || string.IsNullOrEmpty(tmp.text)) continue;
-                    // TMP の GetPreferredValues は正の margin だけを足すので、margin を 0 にして字そのものの幅を量る
                     var m = tmp.margin;
+                    float pw = tl.parentRect.width;
+                    RunOffCache c;
+                    if (_runOffCache.TryGetValue(w, out c) && c.Tmp == tmp && c.Text == tmp.text
+                        && c.Font == tmp.font && Math.Abs(c.Size - tmp.fontSize) <= 0.01f && c.Margin == m
+                        && Math.Abs(c.ParentW - pw) <= 0.5f
+                        && Math.Abs(c.TlW - tl.width) <= 0.5f && Math.Abs(c.TlCx - tl.centerX) <= 0.5f && Math.Abs(c.TlCy - tl.centerY) <= 0.5f
+                        && Math.Abs(c.BgW - bg.width) <= 0.5f && Math.Abs(c.BgCx - bg.centerX) <= 0.5f && Math.Abs(c.BgCy - bg.centerY) <= 0.5f)
+                        continue;
+                    // TMP の GetPreferredValues は正の margin だけを足すので、margin を 0 にして字そのものの幅を量る
                     if (m != UnityEngine.Vector4.zero) tmp.margin = UnityEngine.Vector4.zero;
                     float gw = tmp.GetPreferredValues(tmp.text, float.PositiveInfinity, float.PositiveInfinity).x;
                     if (m != UnityEngine.Vector4.zero) tmp.margin = m;
                     float tw = gw + m.x + m.z;                            // 字の枠（左右の margin の和は dx を変えても同じ）
-                    float cx = 0.5f * tl.parentRect.width;
+                    float cx = 0.5f * pw;
                     bool fix = UnityEngine.Mathf.Abs(tl.width - tw) > 0.5f || UnityEngine.Mathf.Abs(tl.centerX - cx) > 0.5f
                             || UnityEngine.Mathf.Abs(bg.width - (gw + 80f)) > 0.5f || UnityEngine.Mathf.Abs(bg.centerX - cx) > 0.5f
                             || UnityEngine.Mathf.Abs(tl.centerY - bg.centerY) > 0.5f;
-                    if (!fix) continue;
-                    if (_centerLogged < 10)
+                    if (fix)
                     {
-                        _centerLogged++;
-                        Plugin.I.Info($"「…それとも」の案内を中央に: [{Plugin.StripTags(tmp.text)}] 字の枠 幅 {tl.width:F0}→{tw:F0} 中心 {tl.centerX:F0}/{tl.centerY:F0}→{cx:F0}/{bg.centerY:F0}、楕円 幅 {bg.width:F0}→{gw + 80f:F0} 中心 {bg.centerX:F0}→{cx:F0}");
+                        if (_centerLogged < 10)
+                        {
+                            _centerLogged++;
+                            Plugin.I.Info($"「…それとも」の案内を中央に: [{Plugin.StripTags(tmp.text)}] 字の枠 幅 {tl.width:F0}→{tw:F0} 中心 {tl.centerX:F0}/{tl.centerY:F0}→{cx:F0}/{bg.centerY:F0}、楕円 幅 {bg.width:F0}→{gw + 80f:F0} 中心 {bg.centerX:F0}→{cx:F0}");
+                        }
+                        SLayout.WithoutAnimating(() =>
+                        {
+                            tl.width = tw; tl.centerX = cx; tl.centerY = bg.centerY;
+                            bg.width = gw + 80f; bg.centerX = cx;
+                        });
                     }
-                    SLayout.WithoutAnimating(() =>
-                    {
-                        tl.width = tw; tl.centerX = cx; tl.centerY = bg.centerY;
-                        bg.width = gw + 80f; bg.centerX = cx;
-                    });
+                    if (c == null) _runOffCache[w] = c = new RunOffCache();
+                    c.Tmp = tmp; c.Text = tmp.text; c.Font = tmp.font; c.Size = tmp.fontSize; c.Margin = m;
+                    c.ParentW = pw; c.TlW = tl.width; c.TlCx = tl.centerX; c.TlCy = tl.centerY;
+                    c.BgW = bg.width; c.BgCx = bg.centerX; c.BgCy = bg.centerY;
                 }
-                catch (Exception e) { Widgets.RemoveAt(i); UnityEngine.Debug.LogError("HighlandSongJa 案内を中央に: " + e); }
+                catch (Exception e) { _runOffCache.Remove(w); Widgets.RemoveAt(i); UnityEngine.Debug.LogError("HighlandSongJa 案内を中央に: " + e); }
             }
         }
 

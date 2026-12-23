@@ -19,7 +19,7 @@ using UnityEngine.UI;
 
 namespace HighlandSongJa
 {
-    [BepInPlugin("local.highlandsongja", "HighlandSongJa", "0.4.90")]
+    [BepInPlugin("local.highlandsongja", "HighlandSongJa", "0.4.99")]
     // 言語の MOD（a.highlandsong.language）があれば、その後に読み、言語が ja のときだけ動く
     [BepInDependency("a.highlandsong.language", BepInDependency.DependencyFlags.SoftDependency)]
     public class Plugin : BaseUnityPlugin
@@ -39,6 +39,7 @@ namespace HighlandSongJa
         // 冒頭の詩の縦書きの調整（ユーザーが気づいたら直せるように。F9 で読み直し）
         static ConfigEntry<int> PoemFontSize;
         static ConfigEntry<float> PoemCharStep, PoemColumnStep, PoemStanzaGap, PoemTopOffset, PoemRightMargin;
+        static ConfigEntry<bool> F11Shots;
 
         internal static readonly Dictionary<string, string> Dict = new Dictionary<string, string>();
         // 表示の直前の文は斜体などの印（<i>…</i><space=…>）が 1 語ずつ入っていて辞書の英文と合わない。
@@ -120,6 +121,15 @@ namespace HighlandSongJa
             PoemStanzaGap = Config.Bind("Poem", "StanzaGap", 1.0f, "連と連の間に足す空き（文字の大きさの何倍）");
             PoemTopOffset = Config.Bind("Poem", "TopOffset", -140f, "列の始まりの上下のずらし（1080p の px、正で下へ）。0 は英語の詩の 1 行目の高さ。");
             PoemRightMargin = Config.Bind("Poem", "RightMargin", 82f, "画面の右端から空ける幅（1080p の px）。右下の ↵ の印に掛からないように。");
+            // 2026-12-22 夜 ユーザー了承: 配る版では F11 の撮影を最初は切る（押すと約 1.3 秒英語に切り替わり、その間に日記の並びが計算されると字が重なるため）。
+            //   開発版は今まで通り入。設定ファイルで true にすれば配る版でも撮れる
+#if HSJ_PROF
+            const bool f11Default = true;
+#else
+            const bool f11Default = false;
+#endif
+            F11Shots = Config.Bind("Debug", "F11Shots", f11Default,
+                "true で F11 を押すと画面の写真と部品の表を shots\\場面\\ に保存する（訳の確認用）。撮る間の約 1.3 秒、画面が英語に切り替わる / Press F11 to save a screenshot and a table of UI parts (for checking translations). The screen switches to English for about 1.3 s while shooting.");
 
             _dir = Path.Combine(Paths.PluginPath, "HighlandSongJa");
             Directory.CreateDirectory(_dir);
@@ -141,6 +151,11 @@ namespace HighlandSongJa
             try { XuHash.Patch(harmony); } catch (Exception e) { Logger.LogError("ハッシュの表（ui_hash.tsv）を XUnity につなげない: " + e); }   // 配る版だけ
 #if HSJ_PROF
             if (Perf.Enabled.Value) ProfHooks.Install(harmony);   // 開発版だけ: TextMeshPro の字の描き足しなどの時間も数える
+            if (Perf.Enabled.Value)
+            {
+                try { PageTurns.Install(harmony, Perf.FilePath); Runner.Co(PageTurns.MarkEnd()); }   // 開発版だけ: 日記のページめくりの記録
+                catch (Exception e) { Logger.LogError("ページめくりの記録を入れられない: " + e); }
+            }
 #endif
             if (Calibration.AutoCheck.Value)
                 Runner.Co(Calibration.AutoCheckRoutine(Path.Combine(_dir, "shots")));
@@ -150,6 +165,7 @@ namespace HighlandSongJa
             try { Voices.Patch(harmony); }   // 音声の名前で話し手を決める（冒頭の語り）
             catch (Exception e) { Logger.LogError("音声の話者の処理を入れられない: " + e); }
             try { TutorialFit.Patch(harmony); } catch (Exception e) { Logger.LogError("チュートリアルの吹き出しの測り直しを入れられない: " + e); }
+            try { RestFit.Patch(harmony); } catch (Exception e) { Logger.LogError("休む画面の本文の折り返しの直しを入れられない: " + e); }
             try { Choices.Patch(harmony); }   // 選択肢の訳
             catch (Exception e) { Logger.LogError("選択肢の処理を入れられない: " + e); }
             try { NewGamePlus.Patch(harmony); } catch (Exception e) { Logger.LogError("旅の終わりの文の処理を入れられない: " + e); }   // クリア時のダイアログ
@@ -160,6 +176,8 @@ namespace HighlandSongJa
             catch (Exception e) { Logger.LogError("ボタン操作の説明の並べ直しを入れられない: " + e); }
             try { GaelicName.Patch(harmony); }   // 空の字が入ったゲール語名の覚えを消す
             catch (Exception e) { Logger.LogError("ゲール語名の空の字の処理を入れられない: " + e); }
+            try { SunClockFix.Patch(harmony); }  // 時間帯表示の比較ずれ（消える・毎フレーム作り直し）を防ぐ
+            catch (Exception e) { Logger.LogError("時間帯表示の修正を入れられない: " + e); }
             Narrow.Bind(Config);   // 訳の <link="縮"> の字を横に縮める（長体）
             try { Narrow.Patch(harmony); }
             catch (Exception e) { Logger.LogError("横に縮める処理を入れられない: " + e); }
@@ -241,6 +259,38 @@ namespace HighlandSongJa
         }
 
         /// <summary>&lt;…&gt; の印を除く</summary>
+        // 話す選択肢（英語が “ ” でくくってある）の訳を「」でくくる。
+        // 2026-12-23 ユーザー指摘: 前は「訳が「で始まれば付けない」だったので、「王の鼻」の方が合うかも？ には外側が付かず、
+        //   じゃあ「とげの塔」かも？ には付いて、そろわなかった。訳の全体が 1 組の「」でくくってあるときだけ付けない
+        internal static string QuoteWhole(string ja)
+        {
+            string p = StripTags(ja).Trim();
+            bool whole = p.Length >= 2 && p[0] == '「' && p[p.Length - 1] == '」';
+            if (whole)
+            {
+                int depth = 0;
+                for (int i = 0; i < p.Length && whole; i++)
+                {
+                    if (p[i] == '「') depth++;
+                    else if (p[i] == '」') { depth--; if (depth == 0 && i != p.Length - 1) whole = false; }
+                }
+                if (depth != 0) whole = false;
+            }
+            // 2026-12-23 ユーザー了承: 文全体を「」でくくるときは、中の「」を『』に（「ここは『王の鼻』？」）。
+            //   すでに全体が「」なら、その内側（2 段目から）の「」を『』に。<…> の印の中は変えない
+            var sb = new StringBuilder(ja.Length + 2);
+            int d = whole ? 0 : 1; bool tag = false;
+            foreach (char ch in ja)
+            {
+                if (ch == '<') tag = true;
+                else if (ch == '>') tag = false;
+                if (!tag && ch == '「') { d++; sb.Append(d >= 2 ? '『' : '「'); continue; }
+                if (!tag && ch == '」') { sb.Append(d >= 2 ? '』' : '」'); d--; continue; }
+                sb.Append(ch);
+            }
+            return whole ? sb.ToString() : "「" + sb.ToString() + "」";
+        }
+
         internal static string StripTags(string s)
         {
             if (s == null) return "";
@@ -666,13 +716,23 @@ namespace HighlandSongJa
 #if HSJ_PROF
             Perf.Tick();
 #endif
-            if (Input.GetKeyDown(KeyCode.F9)) { LoadDict(); Config.Reload(); _vShift.Clear(); ElementFonts.Load(); Logger.LogInfo($"辞書と設定を読み直し: {Dict.Count} 件"); }
-            // F11: font_tryout の場面を撮る（画面と、映っている字の部品の一覧。shots\場面\）
-            if (Input.GetKeyDown(KeyCode.F11))
+            using var _mem = Prof.M("Update全体");   // 開発版だけ: この処理で増えた C# のメモリ（GC の元）。記録を書く Perf.Tick の分は数えない
+            if (Input.GetKeyDown(KeyCode.F9))
+            {
+                LoadDict(); Config.Reload(); _vShift.Clear();
+                foreach (var v in _subs) v.HasLayout = false;
+                foreach (var v in _shouts) v.HasLayout = false;
+                foreach (var v in _titles) v.HasLayout = false;
+                foreach (var v in _chars) v.HasCache = false;
+                ElementFonts.Load();
+                Logger.LogInfo($"辞書と設定を読み直し: {Dict.Count} 件");
+            }
+            // F11: font_tryout の場面を撮る（訳と、原文へ切り替えた画面を両方 shots\場面\ に保存）
+            if (F11Shots.Value && Input.GetKeyDown(KeyCode.F11) && !_f11Shooting)
             {
                 var d = Path.Combine(Path.Combine(_dir, "shots"), "場面");
                 Directory.CreateDirectory(d);
-                ElementDump.ShotSheet(Path.Combine(d, DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_F11.png"));
+                Runner.Co(F11ShootPair(Path.Combine(d, DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_F11.png")));
             }
             if (Input.GetKeyDown(KeyCode.F10) && (Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)))
             {
@@ -685,7 +745,7 @@ namespace HighlandSongJa
             Poems.RemoveAll(p => p.View == null);
             if (!_xuHooked) TryHookAutoTranslator();
             GaelicName.Update();
-            Calibration.FinishLabelTick();   // 調整画面の「終える」を原文の切り替えに合わせる
+            using (Prof.S("Calibration.FinishLabelTick")) Calibration.FinishLabelTick();   // 調整画面の「終える」を原文の切り替えに合わせる
             ElementFonts.FlushChanged();   // 文が変わった部品のフォントを当て直す（英語のまま出る文は原本のフォント）
             PromptFit.Tick();   // ボタン操作の説明を 1 行に（並べ直し）
             if (Time.unscaledTime > _nextAlive) { _nextAlive = Time.unscaledTime + 10f; Logger.LogInfo($"Update 動作中 字幕 {Active.Count} 件 詩 {Poems.Count} 件"); }
@@ -755,7 +815,7 @@ namespace HighlandSongJa
                         if (Lookup(s, out k2, out ja2) || (bare != s && Lookup(bare, out k2, out ja2)))
                         {
                             ja2 = Ruby(ItalicMarks(ja2));
-                            if (quoted && !ja2.StartsWith("「")) ja2 = "「" + ja2 + "」";
+                            if (quoted) ja2 = QuoteWhole(ja2);
                             ctx.OverrideTranslatedText(ja2);
                             if (++_xuFilled <= 20) Logger.LogInfo($"XUnity の表に無い字をプラグインの辞書で訳した: {k2}");
                             return;
@@ -771,6 +831,38 @@ namespace HighlandSongJa
             catch (Exception e) { _xuHooked = true; Logger.LogWarning("AutoTranslator と連携できません: " + e.Message); }
         }
 
+        bool _f11Shooting;
+        // F11 で原文を撮る間（ModeNow が "Off"）の、撮る前の方式。撮っていないときは null
+        //   この間に始まった文は字幕に登録されず、撮り終えても英語のままだった → 字幕・詩の登録だけはこの方式で行う（SetupPrefix）
+        //   描画は ModeNow が "Off" の間は止まる（DoLateUpdate）ので、原文の写真に訳は写らない
+        internal static string ShotMode;
+        // 訳を撮ったあと、自動確認と同じ OriginalMode で原文へ切り替えて @原文.png を撮り、元の状態へ戻す
+        System.Collections.IEnumerator F11ShootPair(string png)
+        {
+            _f11Shooting = true;
+            bool xu = false, switched = false;
+            string prevOverride = _modeOverride;
+            try
+            {
+                ElementDump.ShotSheet(png);
+                yield return new WaitForSecondsRealtime(0.3f);
+                ShotMode = prevOverride ?? Mode.Value;
+                _modeOverride = "Off";
+                Calibration.OriginalMode(true, ref xu);
+                switched = true;
+                yield return new WaitForSecondsRealtime(1.0f);
+                if (xu) ElementDump.ShotSheet(png.Substring(0, png.Length - 4) + "@原文.png");
+                yield return new WaitForSecondsRealtime(0.3f);
+            }
+            finally
+            {
+                if (switched) Calibration.OriginalMode(false, ref xu);
+                _modeOverride = prevOverride;
+                ShotMode = null;
+                _f11Shooting = false;
+            }
+        }
+
         float _nextAlive;
         void OnDisable() { Logger.LogWarning("プラグインのオブジェクトが無効になった"); }
         void OnDestroy() { Logger.LogWarning("プラグインのオブジェクトが消された（毎フレームの処理は HSJ_Runner で続ける）"); }
@@ -780,12 +872,36 @@ namespace HighlandSongJa
         //   フォントは要素ごとのフォント（fonts\フォント.json）で決める: 部品の場所は HSJ_Overlay/Subtitle/… と HSJ_Overlay/Poem/…
         //   位置の決め方は OnGUI のときと同じ（GUI の座標: 左上が原点、下向きが +y。キャンバスの 1 単位 = 画面の 1 px）
         GameObject _root;
-        RectTransform _subRoot, _poemRoot, _shoutRoot;
-        class SubView { public RectTransform Box; public Image Bg; public TextMeshProUGUI Text, Shadow; }
-        class CharView { public TextMeshProUGUI Text, Shadow; }
+        RectTransform _subRoot, _poemRoot, _shoutRoot, _titleRoot;
+        class SubView
+        {
+            public RectTransform Box; public Image Bg; public TextMeshProUGUI Text, Shadow;
+            public CanvasGroup Group; public float LastGroupAlpha = -1f;   // 枠ごとの濃さ（冒頭の詩の題で使う）
+            public bool HasLayout, LastWrapped;
+            public string LastJa, LastJaShown, LastShShown;
+            public int LastJaPlainLen, LastShPlainLen, LastVis = -1, LastShVis = -1;
+            public float LastSize, LastSrcW, LastPad, LastWMax, LastLineSpacing, LastW, LastH;
+            public TMP_FontAsset LastFont; public Material LastMat;
+            public float LastX = float.NaN, LastY = float.NaN, LastBoxW = float.NaN, LastBoxH = float.NaN, LastScale = float.NaN;
+            // 箱を字の上下に合わせる（12-23）: 字の上端が字の四角の上端からどれだけ下か（要素の縦のずれ dy の分は除く）・測ったときの縦のずれ（margin.y）
+            public float LastTopOff, LastMarginY;
+        }
+        class CharView
+        {
+            public TextMeshProUGUI Text, Shadow;
+            public bool HasCache;
+            public char LastChar;
+            public TMP_FontAsset LastFont; public Material LastMat;
+            public float LastSize, LastAlpha = -1f, LastX = float.NaN, LastY = float.NaN, LastCell, LastRot, LastOff;
+        }
         readonly List<SubView> _subs = new List<SubView>();
         readonly List<SubView> _shouts = new List<SubView>();   // 叫び（英語が大文字だけ）の字幕。部品の場所 HSJ_Overlay/Shout/…（要素「字幕（叫び）」）
         int _shoutsUsed;
+        int _subsShown, _shoutsShown, _charsShown;
+        // 2026-12-23 ユーザー指示（原文は詩の題と本文でフォントが違うので、日本語の題も字幕と別に選びたい）:
+        //   冒頭の詩の題の訳は別の部品 HSJ_Overlay/PoemTitle/…（要素「詩の題（日本語）」）に出す
+        readonly List<SubView> _titles = new List<SubView>();
+        int _titlesUsed, _titlesShown;
         readonly List<CharView> _chars = new List<CharView>();
         bool _drawErrorLogged;
 
@@ -800,6 +916,7 @@ namespace HighlandSongJa
             _subRoot = NewRect("Subtitle", _root.transform);
             _poemRoot = NewRect("Poem", _root.transform);
             _shoutRoot = NewRect("Shout", _root.transform);
+            _titleRoot = NewRect("PoemTitle", _root.transform);
         }
 
         static RectTransform NewRect(string name, Transform parent)
@@ -832,16 +949,18 @@ namespace HighlandSongJa
             rt.localEulerAngles = new Vector3(0, 0, -rot);
         }
 
-        SubView GetSub(int i, bool shout = false)
+        SubView GetSub(int i, bool shout = false, bool title = false)
         {
-            var list = shout ? _shouts : _subs;
+            var list = title ? _titles : shout ? _shouts : _subs;
             while (list.Count <= i)
             {
-                var box = NewRect("Box", shout ? _shoutRoot : _subRoot);
+                var box = NewRect("Box", title ? _titleRoot : shout ? _shoutRoot : _subRoot);
                 var v = new SubView { Box = box };
                 v.Bg = box.gameObject.AddComponent<Image>();
                 v.Bg.color = new Color(0, 0, 0, 0.45f);
                 v.Bg.raycastTarget = false;
+                v.Group = box.gameObject.AddComponent<CanvasGroup>();
+                v.Group.blocksRaycasts = false; v.Group.interactable = false;
                 v.Shadow = NewText("Shadow", box);
                 v.Text = NewText("Text", box);
                 list.Add(v);
@@ -865,11 +984,16 @@ namespace HighlandSongJa
         internal void DoLateUpdate()
         {
             using var _prof = Prof.S("LateUpdate全体");
+            using var _mem = Prof.M("LateUpdate全体");
+#if HSJ_PROF
+            PageTurns.MarkLate();
+#endif
             GaelicName.LateUpdate();
-            Choices.CenterRunOff();     // 会話の選択肢の下の「…それとも立ち去る」を楕円の中央に
-            LatencyNote.LateUpdate();   // ヘッドホンの画面の文の下に（調整済み：○○ms）   // ゲール語名の下のカタカナ（ruby）を置く
+            using (Prof.S("Choices.CenterRunOff")) Choices.CenterRunOff();     // 会話の選択肢の下の「…それとも立ち去る」を楕円の中央に
+            using (Prof.S("LatencyNote")) LatencyNote.LateUpdate();   // ヘッドホンの画面の文の下に（調整済み：○○ms）   // ゲール語名の下のカタカナ（ruby）を置く
+            using (Prof.S("BeatLine")) BeatLine.LateUpdate();         // ジャンプのタイミング調整の「拍に合わせて [Space] を押してください」を画面の中央に
             int subs = 0, chars = 0;
-            _shoutsUsed = 0;
+            _shoutsUsed = 0; _titlesUsed = 0;
             try
             {
                 // 日記が開いている間は字幕・詩を出さない（英語は日記の下に隠れている）
@@ -882,30 +1006,36 @@ namespace HighlandSongJa
                 if (!journal && ModeNow != "Off" && ModeNow != "Replace" && (Active.Count > 0 || Poems.Count > 0))
                 {
                     EnsureRoot();
-                    subs = LayoutSubtitles();
-                    chars = LayoutPoems();
+                    using (Prof.S("LayoutSubtitles")) subs = LayoutSubtitles();
+                    using (Prof.S("LayoutPoems")) chars = LayoutPoems();
                 }
             }
             catch (Exception e) { if (!_drawErrorLogged) { _drawErrorLogged = true; Logger.LogError("字幕・詩の表示で失敗: " + e); } }
-            for (int i = subs; i < _subs.Count; i++) if (_subs[i].Box.gameObject.activeSelf) _subs[i].Box.gameObject.SetActive(false);
-            for (int i = _shoutsUsed; i < _shouts.Count; i++) if (_shouts[i].Box.gameObject.activeSelf) _shouts[i].Box.gameObject.SetActive(false);
+            for (int i = subs; i < _subsShown && i < _subs.Count; i++) if (_subs[i].Box.gameObject.activeSelf) _subs[i].Box.gameObject.SetActive(false);
+            _subsShown = subs;
+            for (int i = _shoutsUsed; i < _shoutsShown && i < _shouts.Count; i++) if (_shouts[i].Box.gameObject.activeSelf) _shouts[i].Box.gameObject.SetActive(false);
+            _shoutsShown = _shoutsUsed;
+            for (int i = _titlesUsed; i < _titlesShown && i < _titles.Count; i++) if (_titles[i].Box.gameObject.activeSelf) _titles[i].Box.gameObject.SetActive(false);
+            _titlesShown = _titlesUsed;
             // 出ている日本語の字幕の四角を渡し、チュートリアルの真ん中の枠が重なれば上へずらす
             _subRects.Clear();
             Rect sr;
             for (int i = 0; i < subs && i < _subs.Count; i++) if (ScreenRectOf(_subs[i].Box, out sr)) _subRects.Add(sr);
             for (int i = 0; i < _shoutsUsed && i < _shouts.Count; i++) if (ScreenRectOf(_shouts[i].Box, out sr)) _subRects.Add(sr);
+            for (int i = 0; i < _titlesUsed && i < _titles.Count; i++) if (ScreenRectOf(_titles[i].Box, out sr)) _subRects.Add(sr);
             // チュートリアルの枠が英語の字幕に重なる件:
             //   日本語の字幕だけを見ていたので、英語の字幕（ゲームの字）と重なっても動かさなかった → 日本語の字幕を出している英語の文の四角も渡す
             if (subs > 0)
                 for (int i = Math.Max(0, Active.Count - MaxLines.Value); i < Active.Count; i++)
                     if (Active[i].Key != null && WordsRectOf(Active[i].Key, out sr)) _subRects.Add(sr);
-            TutorialFit.LateUpdate(_subRects);
-            LookFurtherFit.LateUpdate(_subRects);   // 「遠くを見る」の案内を字幕の上へ
-            for (int i = chars; i < _chars.Count; i++)
+            using (Prof.S("TutorialFit.LateUpdate")) TutorialFit.LateUpdate(_subRects);
+            using (Prof.S("LookFurtherFit.LateUpdate")) LookFurtherFit.LateUpdate(_subRects);   // 「遠くを見る」の案内を字幕の上へ
+            for (int i = chars; i < _charsShown && i < _chars.Count; i++)
             {
                 if (_chars[i].Text.gameObject.activeSelf) _chars[i].Text.gameObject.SetActive(false);
                 if (_chars[i].Shadow.gameObject.activeSelf) _chars[i].Shadow.gameObject.SetActive(false);
             }
+            _charsShown = chars;
         }
 
         // 英語の文（AnimatedTextView）の画面上の四角を毎フレーム測り、その隣に日本語を出す
@@ -944,7 +1074,12 @@ namespace HighlandSongJa
 
         // 吹き出しごとに、訳を英語の上・下のどちらに置いたか
         static readonly Dictionary<AnimatedTextView, bool> _side = new Dictionary<AnimatedTextView, bool>();
-        internal static void ClearSide(AnimatedTextView v) { if (v != null) _side.Remove(v); }
+        // 画面からはみ出したので、望む側の反対へ移している文（同じ文の間だけ覚える）
+        //   英語の位置がカメラの揺れで 1px 動くだけで、はみ出す／はみ出さないが入れ替わり、訳が上下を行き来していた
+        //   → 一度移したら、望む側に FlipBackMargin 以上の余裕ができるまで戻さない
+        static readonly HashSet<AnimatedTextView> _flipped = new HashSet<AnimatedTextView>();
+        const float FlipBackMargin = 24f;   // 1080px の画面での px（scale を掛けて使う）
+        internal static void ClearSide(AnimatedTextView v) { if (v != null) { _side.Remove(v); _flipped.Remove(v); } }
 
         /// <summary>英語の字（1 語ずつの部品）の四角を合わせた画面の四角。部品が無ければ false</summary>
         static bool WordsRectOf(AnimatedTextView view, out Rect r)
@@ -978,10 +1113,10 @@ namespace HighlandSongJa
         }
 
         /// <summary>見せる字の数（TMP の maxVisibleCharacters。字の数はタグを除いた長さで数える）</summary>
-        static int VisibleCount(string plain, float prog)
+        static int VisibleCountLen(int plainLen, float prog)
         {
             if (prog >= 1f) return 99999;
-            return Mathf.Clamp(Mathf.CeilToInt(plain.Length * prog), 0, plain.Length);
+            return Mathf.Clamp(Mathf.CeilToInt(plainLen * prog), 0, plainLen);
         }
 
         // 字幕の折り返しは空白の位置だけで: 空白（半角・全角）・改行で区切った一続きを <nobr> でくくる。
@@ -1078,7 +1213,7 @@ namespace HighlandSongJa
             float scale = Screen.height / 1080f;
             float size = Mathf.Max(10, Mathf.RoundToInt(FontSize.Value * scale));
             float pad = 8 * scale, gap = Gap.Value * scale;
-            if (_side.Count > 64) _side.Clear();
+            if (_side.Count > 64 || _flipped.Count > 64) { _side.Clear(); _flipped.Clear(); }   // 2 つは一緒に消す（Gemini の指摘 12-22）
             bool log = Time.unscaledTime > _nextPosLog;
             if (log) _nextPosLog = Time.unscaledTime + 2f;
             int n = 0;
@@ -1120,55 +1255,134 @@ namespace HighlandSongJa
                 }
                 // 叫び（英語が大文字だけ）は別の部品（要素「字幕（叫び）」）に出し、font_tryout でフォント・大きさを選べるように
                 bool shout = ShoutViews.Contains(view);
-                var v = shout ? GetSub(_shoutsUsed++, true) : GetSub(n++);
-                if (!v.Box.gameObject.activeSelf) v.Box.gameObject.SetActive(true);   // 先に出す（要素のフォントが OnEnable で付く）
+                bool title = QuoteLayoutOf(view) != null;   // 冒頭の詩の画面の中で字幕になるのは題だけ（本文は縦書き）
+                var v = title ? GetSub(_titlesUsed++, false, true) : shout ? GetSub(_shoutsUsed++, true) : GetSub(n++);
+                if (!v.Box.gameObject.activeSelf) { v.Box.gameObject.SetActive(true); v.HasLayout = false; v.LastX = float.NaN; v.LastVis = -1; v.LastShVis = -1; v.LastGroupAlpha = -1f; }   // 先に出す（要素のフォントが OnEnable で付く）
                 var t = v.Text;
                 float size0 = size;
                 // 字の大きさに要素の倍率を掛ける（font_tryout の「大きさ（倍）」がゲームでも効くように。字幕（日本語）は 1.0）
-                size = Mathf.Round(size * ElementFonts.ScaleFor(shout ? "HSJ_Overlay/Shout/Box/Text" : "HSJ_Overlay/Subtitle/Box/Text"));
-                t.fontSize = size; t.richText = true; t.enableWordWrapping = true; t.alignment = TextAlignmentOptions.Top; t.color = Color.white;
+                size = Mathf.Round(size * ElementFonts.ScaleFor(title ? "HSJ_Overlay/PoemTitle/Box/Text" : shout ? "HSJ_Overlay/Shout/Box/Text" : "HSJ_Overlay/Subtitle/Box/Text"));
                 var sh = v.Shadow;
-                sh.font = t.font; sh.fontSharedMaterial = t.fontSharedMaterial; sh.lineSpacing = t.lineSpacing;
-                // 影は <nobr> を使うので richText にする（影の文はタグを外してあるので、ほかの印は入らない）
-                sh.fontSize = size; sh.richText = true; sh.enableWordWrapping = true; sh.alignment = TextAlignmentOptions.Top; sh.color = new Color(0, 0, 0, 0.9f);
-                string shPlain = Tags.Replace(RubyTags.Replace(ja, ""), "");   // 影にはルビを付けない（印を除くとルビが親字の後ろに並ぶため）
-
-                // 枠の幅は英語の幅ではなく、日本語の訳に要る幅（折り返さないときの幅）で決める。上限を越えたら折り返す
-                // 半端な所で 2 行になるのを避ける: 1 行に収まらないときは、英語の字と同じ幅で折り返す（上限は同じ）
-                float w1 = t.GetPreferredValues(ja, 100000f, 0).x + pad * 2 + 1f;
                 float wMax = Screen.width * MaxWidth.Value;
-                float w = w1 <= wMax ? w1 : Mathf.Min(src.width + pad * 2 + 1f, wMax);
-                // 折り返すときは空白の位置だけで折る（字の途中で折らない）。1 行に収まるときは何もしない
-                string jaShown = ja, shShown = shPlain;
-                if (w1 > w)
+                bool needMeasure = !v.HasLayout || v.LastJa != ja || Math.Abs(v.LastSize - size) > 0.01f
+                    || Math.Abs(v.LastPad - pad) > 0.01f || Math.Abs(v.LastWMax - wMax) > 0.5f
+                    || v.LastFont != t.font || v.LastMat != t.fontSharedMaterial
+                    || Math.Abs(v.LastLineSpacing - t.lineSpacing) > 0.001f
+                    || Math.Abs(v.LastMarginY - t.margin.y) > 0.01f
+                    || (v.LastWrapped && Math.Abs(v.LastSrcW - src.width) > 0.5f);
+                if (needMeasure)
                 {
-                    // 空白で区切った一続きが英語の幅より長いと、字の途中で折れていた。
-                    //   一続きが入る幅まで枠を広げる（上限 wMax まで）
-                    float seg = LongestSegment(t, ja) + pad * 2 + 1f;
-                    if (seg > w) w = Mathf.Min(seg, wMax);
-                    jaShown = SpaceWrap(t, ja, w - pad * 2);
-                    shShown = SpaceWrap(t, shPlain, w - pad * 2);
+                    if (Math.Abs(t.fontSize - size) > 0.01f) t.fontSize = size;
+                    if (!t.richText) t.richText = true;
+                    if (!t.enableWordWrapping) t.enableWordWrapping = true;
+                    if (t.alignment != TextAlignmentOptions.Top) t.alignment = TextAlignmentOptions.Top;
+                    if (t.color != Color.white) t.color = Color.white;
+                    if (sh.font != t.font) sh.font = t.font;
+                    if (sh.fontSharedMaterial != t.fontSharedMaterial) sh.fontSharedMaterial = t.fontSharedMaterial;
+                    if (Math.Abs(sh.lineSpacing - t.lineSpacing) > 0.001f) sh.lineSpacing = t.lineSpacing;
+                    // 影は <nobr> を使うので richText にする（影の文はタグを外してあるので、ほかの印は入らない）
+                    if (Math.Abs(sh.fontSize - size) > 0.01f) sh.fontSize = size;
+                    if (!sh.richText) sh.richText = true;
+                    if (!sh.enableWordWrapping) sh.enableWordWrapping = true;
+                    if (sh.alignment != TextAlignmentOptions.Top) sh.alignment = TextAlignmentOptions.Top;
+                    var shCol = new Color(0, 0, 0, 0.9f);
+                    if (sh.color != shCol) sh.color = shCol;
+                    string shPlain = Tags.Replace(RubyTags.Replace(ja, ""), "");   // 影にはルビを付けない（印を除くとルビが親字の後ろに並ぶため）
+
+                    // 枠の幅は英語の幅ではなく、日本語の訳に要る幅（折り返さないときの幅）で決める。上限を越えたら折り返す
+                    // 半端な所で 2 行になるのを避ける: 1 行に収まらないときは、英語の字と同じ幅で折り返す（上限は同じ）
+                    float w1 = t.GetPreferredValues(ja, 100000f, 0).x + pad * 2 + 1f;
+                    float w = w1 <= wMax ? w1 : Mathf.Min(src.width + pad * 2 + 1f, wMax);
+                    // 折り返すときは空白の位置だけで折る（字の途中で折らない）。1 行に収まるときは何もしない
+                    string jaShown = ja, shShown = shPlain;
+                    bool wrapped = w1 > w;
+                    if (wrapped)
+                    {
+                        // 空白で区切った一続きが英語の幅より長いと、字の途中で折れていた。
+                        //   一続きが入る幅まで枠を広げる（上限 wMax まで）
+                        float seg = LongestSegment(t, ja) + pad * 2 + 1f;
+                        if (seg > w) w = Mathf.Min(seg, wMax);
+                        jaShown = SpaceWrap(t, ja, w - pad * 2);
+                        shShown = SpaceWrap(t, shPlain, w - pad * 2);
+                    }
+                    if (t.text != jaShown) t.text = jaShown;
+                    if (sh.text != shShown) sh.text = shShown;
+                    float h = t.GetPreferredValues(jaShown, w - pad * 2, 0).y + pad * 2;
+                    // 2026-12-23 ユーザー指示（案 2）: 箱を字の上下に合わせ、要素の縦のずれ（dy）は箱ごと動かす。
+                    //   前は箱の高さ＝GetPreferredValues の高さ＋上下 pad で、dy（margin.y、ElementFonts.ApplyAdj）は字だけを下げたので、
+                    //   字と箱の上下の空きがずれた（F11 14:56:27 で上 14・下 7）。正の margin.y は GetPreferredValues の高さにも足される
+                    //   （work/decomp_tmp/TMP_Text.cs 4096 行）。行の間（line）が 1 行の高さを変えるかは未確認（12-24 Gemini は変えないと読んだ）。
+                    //   ルビ（<voffset>）の字は行の上端（ascender）に入る（同 3824・3827 行の Max）。
+                    //   実際に並べた行の上端（1 行目の ascender）〜下端（最後の行の descender）を測り、箱はそれに上下 pad を足した高さにする。
+                    //   dy 0・line 0 なら前と同じ（GetPreferredValues の高さも ascender − descender）
+                    float topOff = 0f;
+                    {
+                        var tr0 = t.rectTransform; tr0.anchorMin = tr0.anchorMax = new Vector2(0, 1);
+                        Place(tr0, pad, pad, w - pad * 2, Mathf.Max(h - pad * 2, 1f));
+                        t.maxVisibleCharacters = 99999; v.LastVis = -1;   // 全部の字で行を測る（下で出す字数に戻す）
+                        t.ForceMeshUpdate();
+                        var ti = t.textInfo;
+                        if (ti != null && ti.lineCount > 0)
+                        {
+                            float asc = ti.lineInfo[0].ascender, desc = ti.lineInfo[ti.lineCount - 1].descender;
+                            if (asc > desc)
+                            {
+                                topOff = tr0.rect.yMax - asc - t.margin.y;
+                                h = (asc - desc) + pad * 2;
+                            }
+                        }
+                    }
+                    v.LastTopOff = topOff; v.LastMarginY = t.margin.y; v.LastX = float.NaN;   // 置き直す
+                    v.HasLayout = true; v.LastWrapped = wrapped;
+                    v.LastJa = ja; v.LastJaShown = jaShown; v.LastShShown = shShown;
+                    v.LastJaPlainLen = Tags.Replace(ja, "").Length; v.LastShPlainLen = shPlain.Length;
+                    v.LastSize = size; v.LastSrcW = src.width; v.LastPad = pad; v.LastWMax = wMax;
+                    v.LastFont = t.font; v.LastMat = t.fontSharedMaterial; v.LastLineSpacing = t.lineSpacing;
+                    v.LastW = w; v.LastH = h;
                 }
-                t.text = jaShown;
-                sh.text = shShown;
+                float wCur = v.LastW, hCur = v.LastH;
                 // 原文が出るのに合わせて訳を出す（Sync: 原文の語の不透明さの合計の割合だけ、訳の字を先頭から出す）
                 float prog = RevealProgress(view);
-                t.maxVisibleCharacters = VisibleCount(Tags.Replace(ja, ""), prog);
-                sh.maxVisibleCharacters = VisibleCount(shPlain, prog);
-                float h = t.GetPreferredValues(jaShown, w - pad * 2, 0).y + pad * 2;
-                float yAbove = src.yMin - gap - h, yBelow = src.yMax + gap;
-                if (above && yAbove < 0) above = false;
-                else if (!above && yBelow + h > Screen.height) above = true;
+                // 冒頭の詩の題（The Pilgrims' Aiding）: 原文は語がほぼ一緒に薄く出るので、訳も 1 字ずつではなく全部の字を原文の濃さで出す。
+                //   場面ごと消えるとき（OpeningQuote.Hide の groupAlpha、2 秒）は本文の縦書きと同じく一緒に消す（前は題だけ残った）
+                float boxAlpha = 1f;
+                var oqLayout = QuoteLayoutOf(view);
+                //   12-22 ユーザー指定: 原文が出きるとき（最後の語のフェードイン）に合わせて、訳の全文を一緒にフェードインする
+                if (oqLayout != null) { boxAlpha = LastWordProgress(view) * oqLayout.groupAlpha; prog = 1f; }
+                if (Math.Abs(v.LastGroupAlpha - boxAlpha) > 0.002f) { v.Group.alpha = boxAlpha; v.LastGroupAlpha = boxAlpha; }
+                int vis = VisibleCountLen(v.LastJaPlainLen, prog);
+                int shVis = VisibleCountLen(v.LastShPlainLen, prog);
+                if (v.LastVis != vis) { t.maxVisibleCharacters = vis; v.LastVis = vis; }
+                if (v.LastShVis != shVis) { sh.maxVisibleCharacters = shVis; v.LastShVis = shVis; }
+                // 要素の縦のずれ（dy）は箱ごと動かす（12-23）。はみ出しの判定もずらした後の位置で（12-24 Gemini の指摘）
+                float yAbove = src.yMin - gap - hCur + v.LastMarginY, yBelow = src.yMax + gap + v.LastMarginY;
+                bool want = above, wasFlipped = _flipped.Contains(view);
+                float back = wasFlipped ? FlipBackMargin * scale : 0f;   // 反対側へ移している間は、戻すのに余裕を求める
+                bool fitsAbove = yAbove >= 0, fitsBelow = yBelow + hCur <= Screen.height;
+                // 望む側に余裕があれば望む側。余裕が無くても、反対側がはみ出し望む側には入るなら望む側（英語に重ねないため）
+                if (want) above = yAbove >= back || (fitsAbove && !fitsBelow);
+                else above = !(Screen.height - (yBelow + hCur) >= back || (fitsBelow && !fitsAbove));
+                if (above != want) { if (!wasFlipped) _flipped.Add(view); why += "・はみ出して反対側"; }
+                else if (wasFlipped) _flipped.Remove(view);
                 float y = above ? yAbove : yBelow;
-                float x = Mathf.Clamp(src.center.x - w / 2f, 0, Screen.width - w);
-                y = Mathf.Clamp(y, 0, Screen.height - h);
-                if (log) Logger.LogInfo($"字幕の位置 [{why}] 英語 {src} → 日本語 {(above ? "上" : "下")} ({x:F0}, {y:F0}, {w:F0}, {h:F0}) フォント {(t.font != null ? t.font.name : "なし")}");
-                v.Box.pivot = new Vector2(0, 1);
-                v.Box.anchoredPosition = new Vector2(x, -y);
-                v.Box.sizeDelta = new Vector2(w, h);
-                v.Box.localEulerAngles = Vector3.zero;
-                var tr = t.rectTransform; tr.anchorMin = tr.anchorMax = new Vector2(0, 1); Place(tr, pad, pad, w - pad * 2, h - pad * 2);
-                var sr = sh.rectTransform; sr.anchorMin = sr.anchorMax = new Vector2(0, 1); Place(sr, pad + 2 * scale, pad + 2 * scale, w - pad * 2, h - pad * 2);
+                float x = Mathf.Clamp(src.center.x - wCur / 2f, 0, Screen.width - wCur);
+                y = Mathf.Clamp(y, 0, Screen.height - hCur);
+                if (log) Logger.LogInfo($"字幕の位置 [{why}] 英語 {src} → 日本語 {(above ? "上" : "下")} ({x:F0}, {y:F0}, {wCur:F0}, {hCur:F0}) フォント {(t.font != null ? t.font.name : "なし")}");
+                if (float.IsNaN(v.LastX) || Math.Abs(v.LastX - x) > 0.25f || Math.Abs(v.LastY - y) > 0.25f
+                    || Math.Abs(v.LastBoxW - wCur) > 0.25f || Math.Abs(v.LastBoxH - hCur) > 0.25f || Math.Abs(v.LastScale - scale) > 0.001f)
+                {
+                    v.Box.pivot = new Vector2(0, 1);
+                    v.Box.anchoredPosition = new Vector2(x, -y);
+                    v.Box.sizeDelta = new Vector2(wCur, hCur);
+                    v.Box.localEulerAngles = Vector3.zero;
+                    // 字の上端が箱の上端から pad の所に来るよう、字の四角を上へ（字の四角の中の空き topOff と dy の margin.y の分）ずらす
+                    //   影は自分の margin.y で引く（影の部品にも要素が当たり同じずれが入るが、値が違っても字から 2px 下に来るように。12-24 Gemini の指摘）
+                    float ty = pad - v.LastTopOff - v.LastMarginY;
+                    float tys = pad - v.LastTopOff - sh.margin.y;
+                    var tr = t.rectTransform; tr.anchorMin = tr.anchorMax = new Vector2(0, 1); Place(tr, pad, ty, wCur - pad * 2, hCur - pad * 2);
+                    var sr = sh.rectTransform; sr.anchorMin = sr.anchorMax = new Vector2(0, 1); Place(sr, pad + 2 * scale, tys + 2 * scale, wCur - pad * 2, hCur - pad * 2);
+                    v.LastX = x; v.LastY = y; v.LastBoxW = wCur; v.LastBoxH = hCur; v.LastScale = scale;
+                }
                 size = size0;
             }
             return n;
@@ -1178,6 +1392,31 @@ namespace HighlandSongJa
         static readonly AccessTools.FieldRef<AnimatedTextView, List<SLayout>> WordsRef = AccessTools.FieldRefAccess<AnimatedTextView, List<SLayout>>("_wordLayouts");
         static readonly AccessTools.FieldRef<AnimatedTextView, float> MaxAlphaRef = AccessTools.FieldRefAccess<AnimatedTextView, float>("_maxWordAlpha");
         float _nextPoemLog;
+
+        // 英語の文が冒頭の詩の画面（OpeningQuote）の中にあれば、その画面の SLayout（groupAlpha で場面ごと薄くなる）。無ければ null。
+        //   毎フレーム親をたどらないよう、文の部品ごとに覚える（部品は使い回されるが、親は変わらない）
+        static readonly Dictionary<AnimatedTextView, SLayout> _quoteLayout = new Dictionary<AnimatedTextView, SLayout>();
+        /// <summary>最後の語の濃さ（0〜1）。ゲームは語を順にフェードインするので、これが 1 なら原文が出きっている</summary>
+        static float LastWordProgress(AnimatedTextView view)
+        {
+            var ws = WordsRef(view);
+            if (ws == null || ws.Count == 0) return 1f;
+            float max = MaxAlphaRef(view); if (max <= 0f) max = 1f;
+            for (int i = ws.Count - 1; i >= 0; i--)
+                if (ws[i] != null) return Mathf.Clamp01(ws[i].alpha / max);
+            return 1f;
+        }
+
+        static SLayout QuoteLayoutOf(AnimatedTextView view)
+        {
+            SLayout l;
+            if (_quoteLayout.TryGetValue(view, out l)) return l;
+            if (_quoteLayout.Count > 64) _quoteLayout.Clear();
+            var oq = view.GetComponentInParent<OpeningQuote>();
+            l = oq != null ? oq.GetComponent<SLayout>() : null;
+            _quoteLayout[view] = l;
+            return l;
+        }
 
         // AnimatedTextView.Setup と同じ分け方（行は \n、語は空白。空の行も 1 語と数える）で、各連の最初の語の番号を出す
         internal static int[] StanzaStarts(string text)
@@ -1287,24 +1526,46 @@ namespace HighlandSongJa
             {
                 var v = GetChar(n++);
                 var t = v.Text;
-                if (!t.gameObject.activeSelf) t.gameObject.SetActive(true);   // 先に出す（要素のフォントが OnEnable で付く）
-                if (!v.Shadow.gameObject.activeSelf) v.Shadow.gameObject.SetActive(true);
-                string s = c.ToString();
-                t.fontSize = size; t.enableWordWrapping = false; t.richText = false; t.alignment = TextAlignmentOptions.Center;
-                t.color = new Color(1, 1, 1, alpha);
-                if (t.text != s) t.text = s;
                 var sh = v.Shadow;
-                sh.font = t.font; sh.fontSharedMaterial = t.fontSharedMaterial;
-                sh.fontSize = size; sh.enableWordWrapping = false; sh.richText = false; sh.alignment = TextAlignmentOptions.Center;
-                sh.color = new Color(0, 0, 0, 0.9f * alpha);
-                if (sh.text != s) sh.text = s;
-
+                if (!t.gameObject.activeSelf) { t.gameObject.SetActive(true); v.HasCache = false; }   // 先に出す（要素のフォントが OnEnable で付く）
+                if (!sh.gameObject.activeSelf) { sh.gameObject.SetActive(true); v.HasCache = false; }
+                bool styleChanged = !v.HasCache || v.LastChar != c || v.LastFont != t.font || v.LastMat != t.fontSharedMaterial || Math.Abs(v.LastSize - size) > 0.01f;
+                if (styleChanged)
+                {
+                    string s = c.ToString();
+                    if (Math.Abs(t.fontSize - size) > 0.01f) t.fontSize = size;
+                    if (t.enableWordWrapping) t.enableWordWrapping = false;
+                    if (t.richText) t.richText = false;
+                    if (t.alignment != TextAlignmentOptions.Center) t.alignment = TextAlignmentOptions.Center;
+                    if (t.text != s) t.text = s;
+                    if (sh.font != t.font) sh.font = t.font;
+                    if (sh.fontSharedMaterial != t.fontSharedMaterial) sh.fontSharedMaterial = t.fontSharedMaterial;
+                    if (Math.Abs(sh.fontSize - size) > 0.01f) sh.fontSize = size;
+                    if (sh.enableWordWrapping) sh.enableWordWrapping = false;
+                    if (sh.richText) sh.richText = false;
+                    if (sh.alignment != TextAlignmentOptions.Center) sh.alignment = TextAlignmentOptions.Center;
+                    if (sh.text != s) sh.text = s;
+                    v.LastChar = c; v.LastFont = t.font; v.LastMat = t.fontSharedMaterial; v.LastSize = size;
+                    v.LastAlpha = -1f; v.LastX = float.NaN;
+                }
+                if (Math.Abs(v.LastAlpha - alpha) > 0.002f)
+                {
+                    t.color = new Color(1, 1, 1, alpha);
+                    sh.color = new Color(0, 0, 0, 0.9f * alpha);
+                    v.LastAlpha = alpha;
+                }
                 float dx = 0, dy = 0;
                 if (VerticalMoveChars.IndexOf(c) >= 0) { var d = VerticalShift(t.font, c, size); dx = d.x; dy = d.y; }
                 float rot = VerticalRotateChars.IndexOf(c) >= 0 ? 90f : 0f;
                 float x0 = cx - cell / 2f + dx, y0 = y + dy;
-                Place(t.rectTransform, x0, y0, cell, cell, rot);
-                Place(sh.rectTransform, x0 + off, y0 + off, cell, cell, rot);
+                if (float.IsNaN(v.LastX) || Math.Abs(v.LastX - x0) > 0.25f || Math.Abs(v.LastY - y0) > 0.25f
+                    || Math.Abs(v.LastCell - cell) > 0.25f || Math.Abs(v.LastRot - rot) > 0.1f || Math.Abs(v.LastOff - off) > 0.1f)
+                {
+                    Place(t.rectTransform, x0, y0, cell, cell, rot);
+                    Place(sh.rectTransform, x0 + off, y0 + off, cell, cell, rot);
+                    v.LastX = x0; v.LastY = y0; v.LastCell = cell; v.LastRot = rot; v.LastOff = off;
+                }
+                v.HasCache = true;
                 y += cell;
             }
             return n;
@@ -1360,6 +1621,10 @@ namespace HighlandSongJa
                 ja = Plugin.Ruby(Plugin.ItalicMarks(ja));   // ルビと、訳の斜体の印 _ことば_ を <i> に（訳の決まり.md「斜体の印は訳にも残す」）
                 if (!named) ja = Plugin.WithSpeaker(key, ja, ex != null ? ex.Line : text);   // 話者名
                 string mode = Plugin.ModeNow;
+                // F11 で原文を撮っている間: 字幕・詩の登録だけは撮る前の方式で行う（描画は撮り終えるまで止まる）。
+                //   文を書き換える置き換え（通知など）は、原文の写真に日本語が写るのでしない（英語のまま。保留事項）
+                bool shotHold = mode == "Off" && Plugin.ShotMode != null;
+                if (shotHold) mode = Plugin.ShotMode;
                 // 冒頭の詩の本文（連が空行で分かれている）: 縦書き・連ごと（横の字幕を置き換え）
                 if (mode != "Off" && mode != "Replace" && ja.Contains("\n\n") && __instance.GetComponentInParent<OpeningQuote>() != null)
                 {
@@ -1379,9 +1644,9 @@ namespace HighlandSongJa
                 if (mode == "Subtitle")
                 {
                     Plugin.Active.Add(new KeyValuePair<AnimatedTextView, string>(__instance, ja));
-                    Plugin.I.Info("字幕: " + ja.Replace("\n", " / "));
+                    Plugin.I.Info((shotHold ? "字幕（F11 の撮影中に登録）: " : "字幕: ") + ja.Replace("\n", " / "));
                 }
-                else if (mode == "Replace" && ____settings != null)
+                else if (mode == "Replace" && !shotHold && ____settings != null)
                 {
                     // 山の通知のゲール語名は「原文のアルファベット／カタカナ」の 2 段（日本語名は上の行の文）
                     bool inNote = __instance.GetComponentInParent<Notification>() != null;
