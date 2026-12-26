@@ -19,7 +19,7 @@ using UnityEngine.UI;
 
 namespace HighlandSongJa
 {
-    [BepInPlugin("local.highlandsongja", "HighlandSongJa", "0.4.99")]
+    [BepInPlugin("local.highlandsongja", "HighlandSongJa", "0.4.101")]
     // 言語の MOD（a.highlandsong.language）があれば、その後に読み、言語が ja のときだけ動く
     [BepInDependency("a.highlandsong.language", BepInDependency.DependencyFlags.SoftDependency)]
     public class Plugin : BaseUnityPlugin
@@ -64,12 +64,22 @@ namespace HighlandSongJa
             try { return _showSpeakerProp != null && (bool)_showSpeakerProp.GetValue(null, null); } catch { return false; }
         }
         /// <summary>話者名を付けた訳（付けないときは ja のまま）</summary>
-        internal static string WithSpeaker(string normText, string ja, string shown = null)
+        internal static string WithSpeaker(string normText, string ja, string shown = null, Component view = null)
         {
             string who;
             if (!ShowSpeakerNames()) return ja;
-            // 音声の名前で話し手が決まる行（冒頭の語り）は、それを先に使う（Voices.cs）
+            // 2026-12-26 話者名の不具合 2: 右上の通知の本文（A carved toy wolf. など台本ではモイラの台詞）や冒頭の詩にも付いていた。
+            //   話者名は吹き出しと字幕だけに付ける（通知・詩も AnimatedTextView なので、ここで外す。work/decomp/Notification.cs 35・38 行、OpeningQuote.cs 15・18 行）
+            if (view != null && (view.GetComponentInParent<Notification>() != null || view.GetComponentInParent<OpeningQuote>() != null)) return ja;
+            // 音声の名前で話し手が決まる行（冒頭の語り・夢の声）は、それを先に使う（Voices.cs）
             who = shown != null ? Voices.SpeakerFor(shown) : null;
+            // 2026-12-24 ユーザー指示「すべての対話に話者を」: 吹き出しは部品の名前に話し手の記号がある（WOODSMAN: … など）。
+            //   speakers.tsv の「@記号<TAB>表示名」で引く。同じ英文を何人もが言う行（Aye. など）も話し手が決まる
+            if (who == null)
+            {
+                string code = BubbleSpeaker(view);
+                if (code != null) Speakers.TryGetValue(K(Norm("@" + code)), out who);
+            }
             if (who == null && !Speakers.TryGetValue(normText, out who)) return ja;
             return "（" + who + "）" + ja;
         }
@@ -388,6 +398,15 @@ namespace HighlandSongJa
             // 通知の文に改行を入れたい: 右上の通知だけの訳「@通知|英文」（translation/台詞/通知の改行.tsv）
             if (view.GetComponentInParent<Notification>() != null)
                 return Dict.TryGetValue(K("@通知|" + Norm(text)), out ja) ? ja : null;
+            string spk = BubbleSpeaker(view);
+            if (spk == null) return null;
+            return Dict.TryGetValue(K("@" + spk + "|" + Norm(text)), out ja) ? ja : null;
+        }
+
+        /// <summary>吹き出しの話し手の記号（「Dialogue Bubble View InkInteractable - WHITTLING_GIANT: …」→ WHITTLING_GIANT）。吹き出しでなければ null</summary>
+        internal static string BubbleSpeaker(Component view)
+        {
+            if (view == null) return null;
             var b = view.GetComponentInParent<DialogueBubbleView>();
             if (b == null) return null;
             string n = b.gameObject.name; const string P = "Dialogue Bubble View ";
@@ -397,7 +416,8 @@ namespace HighlandSongJa
             string spk = n.Substring(P.Length, c - P.Length);
             int d = spk.LastIndexOf(" - ", StringComparison.Ordinal);
             if (d >= 0) spk = spk.Substring(d + 3);
-            return Dict.TryGetValue(K("@" + spk.Trim() + "|" + Norm(text)), out ja) ? ja : null;
+            spk = spk.Trim();
+            return spk.Length > 0 ? spk : null;
         }
 
         /// <summary>辞書を引く: そのまま → 印を除いた形 → 字と数字だけの形。見つかれば辞書の英文（key）と訳</summary>
@@ -1619,7 +1639,7 @@ namespace HighlandSongJa
                 }
                 if (ex != null) ja = Exhaust.Apply(ja, ex);
                 ja = Plugin.Ruby(Plugin.ItalicMarks(ja));   // ルビと、訳の斜体の印 _ことば_ を <i> に（訳の決まり.md「斜体の印は訳にも残す」）
-                if (!named) ja = Plugin.WithSpeaker(key, ja, ex != null ? ex.Line : text);   // 話者名
+                if (!named) ja = Plugin.WithSpeaker(key, ja, ex != null ? ex.Line : text, __instance);   // 話者名
                 string mode = Plugin.ModeNow;
                 // F11 で原文を撮っている間: 字幕・詩の登録だけは撮る前の方式で行う（描画は撮り終えるまで止まる）。
                 //   文を書き換える置き換え（通知など）は、原文の写真に日本語が写るのでしない（英語のまま。保留事項）

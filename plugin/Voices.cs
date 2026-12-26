@@ -29,9 +29,22 @@ namespace HighlandSongJa
         {
             try
             {
-                if (__result == null || string.IsNullOrEmpty(__result.audioFilename) || string.IsNullOrEmpty(__result.content)) return;
+                if (__result == null || string.IsNullOrEmpty(__result.content)) return;
                 string k = Plugin.Loose(__result.content);
                 if (k.Length == 0) return;
+                // 2026-12-26 話者名の不具合 1: 音声の無い行は前は何もせず戻ったので、同じ英文を前に別の人が音声つきで言っていると
+                //   その音声の話者名・音声ごとの訳が残っていた（Of course. など）。音声の無い行では、その英文の音声を忘れる
+                //   （台詞は 1 行ずつ解析してすぐ表示する: work/decomp/Narrative.cs 2623 行）
+                //   列（Order）からも外す（残すと、あとで同じ英文を音声つきで覚え直したとき古い位置のまま早く消える。12-26 Gemini の指摘）
+                if (string.IsNullOrEmpty(__result.audioFilename))
+                {
+                    if (AudioOf.Remove(k))
+                    {
+                        int n = Order.Count;
+                        for (int i = 0; i < n; i++) { var q = Order.Dequeue(); if (q != k) Order.Enqueue(q); }
+                    }
+                    return;
+                }
                 if (!AudioOf.ContainsKey(k)) { Order.Enqueue(k); while (Order.Count > 64) AudioOf.Remove(Order.Dequeue()); }
                 AudioOf[k] = __result.audioFilename;
             }
@@ -79,6 +92,9 @@ namespace HighlandSongJa
             if (Prefix.Count == 0) return null;
             string a;
             if (!AudioOf.TryGetValue(Plugin.Loose(shown), out a)) return null;
+            // 2026-12-24 夢の声（VOICES_VO）は音声の名前ごとに 男性の声／女性の声 の行がある: 名前が同じ行を先に使い、無ければ頭の一致（冒頭の語り）
+            string at = a.Trim();
+            foreach (var kv in Prefix) if (string.Equals(at, kv.Key, StringComparison.OrdinalIgnoreCase)) return kv.Value;
             foreach (var kv in Prefix) if (a.StartsWith(kv.Key, StringComparison.OrdinalIgnoreCase)) return kv.Value;
             return null;
         }

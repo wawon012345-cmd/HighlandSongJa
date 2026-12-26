@@ -165,7 +165,8 @@ MOD を作るとき、モイラの手書きのイメージで使ったフォン�
 日本語化とは関係なく、元のゲームの操作の不具合を直す小さな MOD です。日本語化と一緒にも、単独でも使えます。
 
 - [HighlandSongInputFix](https://github.com/wawon012345-cmd/HighlandSongInputFix)：ゲームパッドを使ったあと、キーボードの Enter・Tab・Esc などが効かず、ボタンの表示がパタパタする不具合を直します。
-- [HighlandSongAltControlsFix](https://github.com/wawon012345-cmd/HighlandSongAltControlsFix)：設定の「Alternative gamepad controls」が、決定ボタンを押している間ずっと切り替わり続けるのを直します。
+- [HighlandSongAltControlsFix](https://github.com/wawon012345-cmd/HighlandSongAltControlsFix)：設定の「Alternative gamepad controls（ゲームパッドの使用ボタンを変える）」が正しく働くようにします（0.3.0）。元のゲームでは、キーボードの割り当てを一度でも変える（または「Reset all」を押す）と、チェックを入れてもパッドのボタンが入れ替わりません。決定ボタンを押している間ずっと切り替わり続ける件も直します。
+- プレイ中に設定を開くと項目が薄くなって選べない元のゲームの不具合（日本語化 MOD ありでは「少し乱暴な言葉づかいを許可」）は、日本語化 MOD（v0.4.101 以降）でも直しています。
 
 ## 訳について
 
