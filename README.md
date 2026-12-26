@@ -160,6 +160,13 @@ MOD を作るとき、モイラの手書きのイメージで使ったフォン�
 ### 名前の読み
 - ゲール語やスコットランドの地名・人名のカタカナは、訳した人が調べて当てた読みで、正しい発音とは限りません（例: カナサー城〔Carnassar〕・ストゥーニブリク〔Staoinibrig〕）。
 
+## 一緒に使える単機能 MOD（別のリポジトリ）
+
+日本語化とは関係なく、元のゲームの操作の不具合を直す小さな MOD です。日本語化と一緒にも、単独でも使えます。
+
+- [HighlandSongInputFix](https://github.com/wawon012345-cmd/HighlandSongInputFix)：ゲームパッドを使ったあと、キーボードの Enter・Tab・Esc などが効かず、ボタンの表示がパタパタする不具合を直します。
+- [HighlandSongAltControlsFix](https://github.com/wawon012345-cmd/HighlandSongAltControlsFix)：設定の「Alternative gamepad controls」が、決定ボタンを押している間ずっと切り替わり続けるのを直します。
+
 ## 訳について
 
 一般的な名詞・歴史や神話の言葉・クレジットの見出しを、どう訳したか・なぜそう訳したかを「訳の判断（一般的な名詞や歴史的・神話的な内容の解説、クレジットの見出しの修正）.md」に書いています（zip の中にあります）。
