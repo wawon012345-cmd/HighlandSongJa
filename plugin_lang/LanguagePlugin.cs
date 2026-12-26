@@ -26,7 +26,7 @@ using UnityEngine;
 
 namespace HighlandSongLanguage
 {
-    [BepInPlugin(Guid, "HighlandSongLanguage", "0.1.9")]
+    [BepInPlugin(Guid, "HighlandSongLanguage", "0.1.11")]
     public class LanguagePlugin : BaseUnityPlugin
     {
         public const string Guid = "a.highlandsong.language";
@@ -87,7 +87,7 @@ namespace HighlandSongLanguage
                     new AcceptableValueList<string>(_codes)));
             _showMenu = Config.Bind("Language", "ShowLanguageMenu", true,
                 "true なら設定画面の Graphics の見出しの前に Language の見出しと項目を出す");
-            _speaker = Config.Bind("Language", "ShowSpeakerNames", false, "true なら台詞の訳の前に話者名（（ヘイミッシュ）など）を出す。日本語のときだけ効く（英語には未対応）。話し手が台本で 1 人に決まる文だけ。設定画面の Show speaker names でも切り替えられる");
+            _speaker = Config.Bind("Language", "ShowSpeakerNames", false, "true なら台詞の訳の前に話者名（（ヘイミッシュ）など）を出す。日本語のときだけ効く（英語には未対応）。話し手は 音声の名前 → 吹き出しの話し手 → 英文（台本で話し手が 1 人に決まる文）の順に決める。決まらない字幕（No. など）には付かない。設定画面の Show speaker names でも切り替えられる");
 
             _noXu = Config.Bind("Test", "WithoutXUnity", false, "試し用。true なら言語が日本語でも XUnity.AutoTranslator を起動させない（画面の文字と絵は原文のまま。字幕など日本語化の MOD の機能は動く）。重さを比べるため");
             Current = Decide(_language.Value, langs);
@@ -270,6 +270,20 @@ namespace HighlandSongLanguage
                 try { XUnity.AutoTranslator.Plugin.Core.AutoTranslator.Default?.UnignoreTextComponent(_ignored); }
                 catch (Exception e) { I.Logger.LogError("言語設定の字の印を外せなかった " + e); }
                 _ignored = null;
+            }
+
+            // 2026-12-26 チェックの項目を作るたびに「薄い」印（disabled）を外す（元のゲームの不具合の直し。AltControlsFix 0.3.0 と同じ）
+            //   設定の項目は部品を使い回し（Prototype は最後に戻した物から先に使う）、Setup は disabled を戻さない。
+            //   「Easier music rhythms」が ON だと「Single jump button only」の部品が薄くなり、2 回目に開いた設定（プレイ中）で別の項目に移る。
+            //   MOD なしでは Alternative gamepad controls、この MOD が「Show speaker names」を足すと数がずれて「少し乱暴な言葉づかいを許可」が薄くなる
+            //   （12-26 Steam の写真で確認）。Single jump はこの後でゲームが disabled を設定し直す（SettingsScreen.cs 299 行）。
+            //   AltControlsFix と両方入れても、同じ値を入れるだけなので害はない
+            [HarmonyPatch(typeof(SettingsScreen), "AddToggle")]
+            [HarmonyPostfix]
+            static void AddTogglePostfix(SettingToggle __result)
+            {
+                try { if (__result != null && __result.disabled) __result.disabled = false; }
+                catch (Exception e) { I.Logger.LogError("項目の薄い印を外せなかった " + e); }
             }
         }
     }
