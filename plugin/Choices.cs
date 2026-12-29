@@ -212,7 +212,7 @@ namespace HighlandSongJa
                 ja = Plugin.Ruby(Plugin.ItalicMarks(ja));
                 // 英語が引用符でくくってあれば（話す選択肢）、日本語は「」でくくる
                 string s = Plugin.StripTags(en).Trim();
-                if (s.Length > 1 && (s[0] == '“' || s[0] == '"')) ja = Plugin.QuoteWhole(ja);
+                if (s.Length > 1 && (s[0] == '“' || s[0] == '"')) ja = Plugin.QuoteLike(s, ja);
 
                 // 会話の選択肢は英日（方式 Replace と JaOnly のときを除く）
                 bool narrative = __instance.GetComponentInParent<NarrativeChoicesWidget>() != null;

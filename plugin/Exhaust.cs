@@ -8,7 +8,10 @@
 // 2026-12-23 ユーザー了承で作り直し（さいころをやめ、英語で実際に崩れた所に合わせる）:
 //   ・崩した英文と崩す前の英文を語ごとに比べ、どもった語・回数（1 か 2）、「...」を足した語、疲れの繰り返しを数える
 //   ・どもった語が山の名前の中の語なら、その語に当たる日本語の部分をどもらせる（translation/名前の分け方.tsv → 文節の表の 4 列目）
-//   ・ほかのどもりは、日本語の文頭に近い文節から順に、同じ数・同じ回数だけ（同じ文節は 2 度崩さない。足りなければ捨てる）
+//   ・ほかのどもりは、英語の語に当たる日本語の文節をどもらせる（2026-12-28 ユーザー決定。語の対応は stutter_words.tsv）
+//     対応の表に無い語（the・to・from など）と、表の日本語が訳に無い語だけ、文頭に近い文節から順に
+//     当たる文節はあるが、頭の読みが無い（英字など。数字は 12-28 から読みを付けた）・もうどもっている・疲れの繰り返しが付くときは、別の語へは移さず捨てる
+//     回数は英語と同じ（同じ文節は 2 度崩さない。足りなければ捨てる）
 //   ・頭の字は実際の字（カタカナはカタカナのまま。漢字は読みの頭のひらがな）。開き括弧・_ の後ろに入れる（「き、金属の川」）
 //   ・「…」は英語と同じ数。英語の文の中の位置の割合に近い文節の後へ（最後の文節の後・句読点の後には入れない）
 //   ・疲れ: 英語で繰り返したときだけ、文節の頭の「私・わたし・あなた…」を「私…私」と繰り返す（当たる語が無ければしない）
@@ -37,6 +40,8 @@ namespace HighlandSongJa
         static readonly Dictionary<string, Rec> BySig = new Dictionary<string, Rec>();
         static readonly Queue<string> Order = new Queue<string>();
         static readonly Dictionary<string, Entry> Bunsetsu = new Dictionary<string, Entry>();
+
+        static readonly Dictionary<string, string[]> WordJa = new Dictionary<string, string[]>();   // 英語の語 → 日本語の文節の頭（先に書いた物から探す）
 
         static readonly string[] TiredWords = { "わたし", "私", "あなた", "あんた", "お前", "君", "だけど", "けど", "でも", "もし" };
         const string PunctEnd = "、。！？…」』）,.!?";
@@ -125,6 +130,29 @@ namespace HighlandSongJa
         }
 
         internal static int Count => Bunsetsu.Count;
+        internal static int WordCount => WordJa.Count;
+
+        /// <summary>英語の語と日本語の文節の頭の対応（stutter_words.tsv: 英語の語形を , で<TAB>日本語を | で）。無ければ全部のどもりが文頭からになる</summary>
+        internal static void LoadWords(string path)
+        {
+            WordJa.Clear();
+            if (!File.Exists(path)) return;
+            foreach (var line in File.ReadAllLines(path, Encoding.UTF8))
+            {
+                if (line.Length == 0 || line[0] == '#') continue;
+                var p = line.Split('\t');
+                if (p.Length < 2) continue;
+                var ja = p[1].Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries);
+                foreach (var w in p[0].Split(',')) if (w.Length > 0 && ja.Length > 0) WordJa[w] = ja;
+            }
+        }
+
+        static bool TryWord(string w, out string[] ja)
+        {
+            w = w.Replace('’', '\'');
+            string n = NormWord(w);
+            return WordJa.TryGetValue(n, out ja) || WordJa.TryGetValue(NormWord(w.Split('-')[0]), out ja);
+        }
 
         /// <summary>訳の文節（表に無ければ false）。通知の語の分け方に使う</summary>
         internal static bool TryParts(string ja, out string[] parts)
@@ -172,7 +200,7 @@ namespace HighlandSongJa
             var lineWords = new HashSet<string>();
             if (r.Words != null) foreach (var w in r.Words) foreach (var sw in w.Split('-')) { var x = NormWord(sw); if (x.Length > 0) lineWords.Add(x); }
 
-            var outside = new List<int>();
+            var others = new List<Stutter>();
             foreach (var st in r.Stutters)
             {
                 string first = NormWord(st.Text.Split('-')[0]);
@@ -194,9 +222,8 @@ namespace HighlandSongJa
                         placed = true; break;
                     }
                 }
-                if (!placed) outside.Add(st.Reps);
+                if (!placed) others.Add(st);
             }
-            // 名前の外のどもり: 文頭に近い文節から順に
             //   疲れの繰り返し（私…私）を付ける文節は飛ばす: 英語は繰り返した語をどもらせない
             //   （work/decomp/InkStylingUtility.cs 146-150 行の else if。12-24 Gemini の指摘「私…わ、私」）
             int tiredChunk = -1;
@@ -207,6 +234,31 @@ namespace HighlandSongJa
                     string p0 = parts[i][0], body0 = p0.Substring(SkipLead(p0));
                     foreach (var w in TiredWords) if (body0.StartsWith(w)) { tiredChunk = i; break; }
                 }
+            // 名前の外のどもり: 英語の語に当たる文節へ。当たらない語だけ outside に残す
+            var outside = new List<int>();
+            foreach (var st in others)
+            {
+                string[] want;
+                if (!TryWord(st.Text, out want)) { outside.Add(st.Reps); continue; }
+                bool hit = false, done = false;
+                foreach (var w in want)
+                {
+                    for (int i = 0; i < n && !done; i++)
+                    {
+                        if (b.Chunks[i] == "\n" || parts[i][0].Length == 0) continue;
+                        string p0 = parts[i][0];
+                        if (string.CompareOrdinal(p0, SkipLead(p0), w, 0, w.Length) != 0) continue;
+                        // 「書いて|ある」「待って|いる」のような補助の「ある・いる」は当てない（There's → 書いてあ、ある にしない）
+                        if (i > 0 && (w.StartsWith("あ") || w.StartsWith("い")) && w.Length <= 2 && (b.Chunks[i - 1].EndsWith("て") || b.Chunks[i - 1].EndsWith("で"))) continue;
+                        hit = true;
+                        if (used[i] || i == tiredChunk || heads[i][0].Length == 0) continue;
+                        reps[(long)i * 64] = st.Reps; used[i] = true; done = true;
+                    }
+                    if (done) break;
+                }
+                if (!hit) outside.Add(st.Reps);
+            }
+            // 残り: 文頭に近い文節から順に
             int oi = 0;
             for (int i = 0; i < n && oi < outside.Count; i++)
             {

@@ -19,7 +19,7 @@ using UnityEngine.UI;
 
 namespace HighlandSongJa
 {
-    [BepInPlugin("local.highlandsongja", "HighlandSongJa", "0.4.101")]
+    [BepInPlugin("local.highlandsongja", "HighlandSongJa", "0.4.103")]
     // 言語の MOD（a.highlandsong.language）があれば、その後に読み、言語が ja のときだけ動く
     [BepInDependency("a.highlandsong.language", BepInDependency.DependencyFlags.SoftDependency)]
     public class Plugin : BaseUnityPlugin
@@ -197,7 +197,7 @@ namespace HighlandSongJa
             if (FontTest.Enabled.Value)
                 Runner.Co(FontTest.Run(harmony, Path.Combine(_dir, "shots")));
             Runner.Ensure();   // 毎フレームの処理を消されない部品で動かす（Runner.cs）
-            Logger.LogInfo($"HighlandSongJa 読み込み: 辞書 {Dict.Count} 件, 崩しの文節 {Exhaust.Count} 件, 方式 {ModeNow}, 自動確認 {Calibration.AutoCheck.Value}, 要素の書き出し {ElementDump.Enabled.Value}");
+            Logger.LogInfo($"HighlandSongJa 読み込み: 辞書 {Dict.Count} 件, 崩しの文節 {Exhaust.Count} 件, どもりの語 {Exhaust.WordCount} 語, 方式 {ModeNow}, 自動確認 {Calibration.AutoCheck.Value}, 要素の書き出し {ElementDump.Enabled.Value}");
         }
 
         // 訳の表をハッシュに: 配る版の ja.tsv・speakers.tsv は英文の代わりにハッシュ（FNV-1a 64 bit）を鍵にする。
@@ -299,6 +299,29 @@ namespace HighlandSongJa
                 sb.Append(ch);
             }
             return whole ? sb.ToString() : "「" + sb.ToString() + "」";
+        }
+
+        // 2026-12-28 ユーザー指摘: 山頂の選択肢 “The Demon’s Wall”? は、引用符が名前だけに付いていて「?」は外にある
+        //   （台本 peak_interactable の - "名前"?）。文全体を話す選択肢ではないので、外側の「」を足さない（「魔物の壁」？）。
+        //   名前だけの引用か: 引用符で始まり、次の引用符の後ろが ? ! . , … だけのとき
+        internal static bool QuotedNameOnly(string en)
+        {
+            string p = StripTags(en).Trim();
+            if (p.Length < 4 || (p[0] != '“' && p[0] != '"')) return false;
+            int k = p.IndexOfAny(new[] { '”', '"' }, 1);
+            if (k < 2 || k == p.Length - 1) return false;
+            for (int i = k + 1; i < p.Length; i++) if ("?!.,…".IndexOf(p[i]) < 0) return false;
+            return true;
+        }
+
+        /// <summary>引用符つきの英語の訳に、英語と同じ範囲で「」を付ける（名前だけ、または文全体）</summary>
+        internal static string QuoteLike(string en, string ja)
+        {
+            if (!QuotedNameOnly(en)) return QuoteWhole(ja);
+            if (StripTags(ja).IndexOf('「') >= 0) return ja;   // 辞書の訳にもう付いている
+            int e = ja.Length;
+            while (e > 0 && "？！。、…?!.,".IndexOf(ja[e - 1]) >= 0) e--;
+            return "「" + ja.Substring(0, e) + "」" + ja.Substring(e);
         }
 
         internal static string StripTags(string s)
@@ -495,6 +518,7 @@ namespace HighlandSongJa
             }
             // 疲れ・寒さの崩し用の文節（tools/make_ja_tsv.py が作る）
             Exhaust.Load(Path.Combine(_dir, "ja_bunsetsu.tsv"));
+            Exhaust.LoadWords(Path.Combine(_dir, "stutter_words.tsv"));   // どもった英語の語 → 訳の文節（translation/どもりの語.tsv）
             SeenTexts.Init(Config, _dir);
             Voices.Load(Path.Combine(_dir, "voice_speakers.tsv"));   // 音声の名前の頭 → 話者名
             Voices.LoadJa(Path.Combine(_dir, "voice_ja.tsv"));       // 音声の名前 → その音声だけの訳
@@ -835,7 +859,7 @@ namespace HighlandSongJa
                         if (Lookup(s, out k2, out ja2) || (bare != s && Lookup(bare, out k2, out ja2)))
                         {
                             ja2 = Ruby(ItalicMarks(ja2));
-                            if (quoted) ja2 = QuoteWhole(ja2);
+                            if (quoted) ja2 = QuoteLike(s, ja2);
                             ctx.OverrideTranslatedText(ja2);
                             if (++_xuFilled <= 20) Logger.LogInfo($"XUnity の表に無い字をプラグインの辞書で訳した: {k2}");
                             return;
